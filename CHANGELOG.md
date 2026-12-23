@@ -2,6 +2,27 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
+## [2.12] - 2026-12-23
+
+OPDS 书库订阅版本。新增随包 OPDS 插件，阅读 App 可直接接书库。
+
+### 新增功能
+
+- **OPDS 书库订阅插件**（`app/plugins/user/opds_catalog.py`）：KOReader / Readest / Koodo 等支持 OPDS 的阅读 App
+  可通过 `http://你的IP:5000/opds/` 直接浏览、搜索、下载书库。
+- 端点：`/opds/`（根目录）、`/opds/catalog`（分页书库）、`/opds/categories` 与 `/opds/category/<id>`（分类导航）、
+  `/opds/recent`（最近添加）、`/opds/search?q=`（检索）、`/opds/opensearch.xml`（OpenSearch 描述）、
+  `/opds/download/<id>`（书籍下载）。
+- 认证同时支持网页登录会话 Cookie 与 HTTP Basic（账号密码同网页登录）；无凭证统一返回 401。
+- 权限与主程序一致：隐藏书籍不出现在订阅列表与下载中，路径校验沿用 `_safe_join` 口径，
+  分类导航限制前 200 个有书分类以避免超大响应。
+
+### 部署说明
+
+- 新部署的 Docker 镜像自带 OPDS 插件，无需额外操作即可使用。
+- 已有部署也可把 `opds_catalog.py` 放入数据卷 `instance/plugins/`，重启或点「重新扫描插件目录」即可生效；
+  持久卷中的同名插件优先于随包版本，可在「插件管理」页随时停用。
+
 ## [2.11] - 2026-11-26
 
 安全与稳定性专项版本。修复一批此前只存在于代码审查中、尚未造成事故但一旦触发后果严重的问题。
