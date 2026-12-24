@@ -3,7 +3,7 @@
 **SweetReader** 是一个轻量级的自托管电子书阅读器，支持 EPUB、PDF、TXT、DOCX、MOBI 等
 多种格式。你可以把它部署在 NAS、软路由或任何 Linux 设备上，随时随地阅读自己的书库。
 
-当前版本：**2.12**（[更新日志](CHANGELOG.md)）
+当前版本：**2.13**（[更新日志](CHANGELOG.md)）
 
 ---
 
@@ -47,11 +47,14 @@
 - 支持放入自己的插件文件，管理页可随时重新扫描注册
 - 随包附带 **OPDS 书库订阅** 插件（可在插件管理页停用）
 
-**OPDS 订阅**
+**OPDS 订阅 / 阅读 App 对接**
 
-- 让 KOReader / Readest / Koodo / 支持 OPDS 的阅读 App 直接浏览、搜索、下载书库
-- 订阅地址：`http://你的IP:5000/opds/`，用户名与密码同网页登录（支持 HTTP Basic 与会话 Cookie）
-- 提供分类导航、最近添加、关键词检索、OpenSearch 描述与书籍下载入口
+- 标准 OPDS：KOReader / Readest / Koodo / 静读天下等阅读 App 直接浏览、搜索、下载书库
+  - 订阅地址：`http://你的IP:5000/opds/`，用户名与密码同网页登录（支持 HTTP Basic 与会话 Cookie）
+  - 提供分类导航、最近添加、关键词检索、OpenSearch 描述、封面与书籍下载入口
+- Legado（阅读 3.0）：「书源管理 → 网络导入」填
+  `http://用户名:密码@你的IP:5000/opds/legado/booksource.json`（或先登录网页后打开该地址），
+  导入后即可在 App 内搜索书库、在线阅读全文 TXT；EPUB / PDF 等格式提供原文件下载入口
 - 沿用主程序权限：隐藏书籍不出现在订阅中，文件路径校验与主程序一致，未登录返回 401
 
 **其它**

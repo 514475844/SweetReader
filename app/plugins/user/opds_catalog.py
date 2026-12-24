@@ -1,10 +1,12 @@
-"""OPDS 书库订阅插件：让 KOReader / Readest / Koodo 等阅读 App 直接浏览、搜索、下载书库。
+"""OPDS 书库订阅插件：让 KOReader / Readest / Koodo / 静读天下等阅读 App 直接浏览、搜索、下载书库，
+同时提供 Legado（阅读 3.0）专用书源地址，一键导入即可搜索并在线阅读全文 TXT。
 
 放在 instance/plugins/ 下即被自动加载（持久卷，重部署不丢）。
 认证同时支持：网页登录会话 Cookie、OPDS 客户端常用的 HTTP Basic（用户名 + 密码）。
 沿用主程序的可见性过滤与路径校验，不绕过任何权限。
 """
 import base64
+import json
 import os
 import re
 from datetime import datetime
@@ -61,10 +63,13 @@ def _book_visible(book, user):
         return True
     return BookPermission.query.filter_by(book_id=book.id, user_id=uid, hidden=True).first() is None
 
+
 bp = Blueprint('opds_catalog', __name__)
 
 ATOM_NS = 'http://www.w3.org/2005/Atom'
 OPDS_NS = 'http://opds-spec.org/2010/catalog'
+IMAGE_REL = 'http://opds-spec.org/image'
+THUMB_REL = 'http://opds-spec.org/image/thumbnail'
 ACQ_REL = 'http://opds-spec.org/acquisition'
 NAV_TYPE = 'application/atom+xml;profile=opds-catalog;kind=navigation'
 ACQ_TYPE = 'application/atom+xml;profile=opds-catalog;kind=acquisition'
@@ -87,6 +92,9 @@ MIME = {
     'cbz': 'application/vnd.comicbook+zip',
     'cbr': 'application/vnd.comicbook-rar',
 }
+
+TEXT_EXTS = {'txt', 'md', 'html', 'htm', 'text'}
+MAX_LEGADO_TEXT = 4 * 1024 * 1024  # 单本 TXT 在线正文上限，超出提示下载
 
 
 def _opds_auth(fn):
@@ -129,7 +137,7 @@ def _iso(dt):
 def _feed(title, feed_id, links, entries='', kind=NAV_TYPE):
     xml = [
         '<?xml version="1.0" encoding="utf-8"?>',
-        '<feed xmlns="%s" xmlns:opds="%s">' % (ATOM_NS, OPDS_NS),
+        '<feed xmlns="%s" xmlns:opds="%s" xmlns:dc="http://purl.org/dc/elements/1.1/">' % (ATOM_NS, OPDS_NS),
         '<id>%s</id>' % _xesc(feed_id),
         '<title>%s</title>' % _xesc(title),
         '<updated>%s</updated>' % _iso(datetime.utcnow()),
@@ -158,16 +166,39 @@ def _nav_entry(title, href, uid, updated=None, summary=''):
     )
 
 
-def _book_entry(book, updated=None):
-    ext = (book.file_type or os.path.splitext(book.filename or '')[1].lstrip('.') or '').lower()
+def _book_ext(book):
+    return (book.file_type or os.path.splitext(book.filename or '')[1].lstrip('.') or '').lower()
+
+
+def _cover_url(book):
+    """有封面时返回可访问地址；cover_path 可能是相对 static 的路径或绝对路径。"""
+    cp = (getattr(book, 'cover_path', '') or '').strip()
+    if not cp:
+        return ''
+    if cp.startswith(('http://', 'https://')):
+        return cp
+    return _abs('/opds/cover/%d' % book.id)
+
+
+def _book_entry(book, updated=None, link_prefix='/opds/download'):
+    ext = _book_ext(book)
     mime = MIME.get(ext, 'application/octet-stream')
-    href = _abs('/opds/download/%d' % book.id)
+    href = _abs('%s/%d' % (link_prefix, book.id))
     length = (' length="%d"' % book.file_size) if book.file_size else ''
     cat = book.category.name if book.category else ''
+    cov = _cover_url(book)
+    cover_links = ''
+    if cov:
+        cover_links = (
+            '<link rel="%s" href="%s" type="image/jpeg"/>'
+            '<link rel="%s" href="%s" type="image/jpeg"/>'
+        ) % (IMAGE_REL, _xesc(cov), THUMB_REL, _xesc(cov))
     return (
         '<entry><title>%s</title><id>tag:sweetreader,book:%d</id>'
         '<updated>%s</updated><author><name>%s</name></author>'
+        '<dc:language>zh</dc:language>'
         '<link rel="%s" href="%s" type="%s"%s/>'
+        '%s'
         '%s%s</entry>'
     ) % (
         _xesc(book.title or book.filename or ('Book %d' % book.id)),
@@ -175,19 +206,20 @@ def _book_entry(book, updated=None):
         _iso(updated or book.modified_time or book.upload_date),
         _xesc(book.author or '未知作者'),
         _xesc(ACQ_REL), _xesc(href), _xesc(mime), length,
+        cover_links,
         ('<summary>%s</summary>' % _xesc(book.description)) if book.description else '',
         ('<category term="%s" label="%s"/>' % (_xesc(cat), _xesc(cat))) if cat else '',
     )
 
 
-def _page_links(path, page, per_page, total):
+def _page_links(path, page, per_page, total, kind=ACQ_TYPE):
     def link(rel, p, extra=''):
         sep = '&' if '?' in path else '?'
-        return (rel, _abs('%s%spage=%d&per_page=%d' % (path, sep, p, per_page)), ACQ_TYPE, extra)
+        return (rel, _abs('%s%spage=%d&per_page=%d' % (path, sep, p, per_page)), kind, extra)
 
     links = [('self', _abs('%s?page=%d&per_page=%d' % (
-        path, page, per_page)), ACQ_TYPE, ''),
-        ('start', _abs('%s?page=1&per_page=%d' % (path, per_page)), ACQ_TYPE, '')]
+        path, page, per_page)), kind, ''),
+        ('start', _abs('%s?page=1&per_page=%d' % (path, per_page)), kind, '')]
     pages = max(1, (total + per_page - 1) // per_page)
     if page > 1:
         links.append(link('previous', page - 1))
@@ -196,7 +228,7 @@ def _page_links(path, page, per_page, total):
     return links
 
 
-def _paged_books(query, path, title, feed_id):
+def _page_args():
     try:
         page = max(1, min(100000, int(request.args.get('page', 1))))
     except (TypeError, ValueError):
@@ -205,10 +237,15 @@ def _paged_books(query, path, title, feed_id):
         per_page = max(1, min(200, int(request.args.get('per_page', 50))))
     except (TypeError, ValueError):
         per_page = 50
+    return page, per_page
+
+
+def _paged_books(query, path, title, feed_id, link_prefix='/opds/download'):
+    page, per_page = _page_args()
     query = _visibility_filter(query, g.opds_user)
     total = query.count()
     books = query.order_by(Book.title.asc(), Book.id.asc()).offset((page - 1) * per_page).limit(per_page).all()
-    entries = ''.join(_book_entry(b) for b in books)
+    entries = ''.join(_book_entry(b, link_prefix=link_prefix) for b in books)
     links = _page_links(path, page, per_page, total)
     links.append(('search', _abs('/opds/opensearch.xml'),
                   'application/opensearchdescription+xml', ''))
@@ -306,31 +343,270 @@ def opds_opensearch():
     return Response(xml, mimetype='application/opensearchdescription+xml')
 
 
+def _resolve_book_file(book):
+    base = str(current_app.config['BOOKS_DIR'])
+    path = _safe_join(base, book.relative_path) or _safe_join(base, book.filename)
+    if not path or not os.path.exists(path) or not os.path.isfile(path):
+        return None
+    return path
+
+
+@bp.route('/opds/cover/<int:book_id>')
+@_opds_auth
+def opds_cover(book_id):
+    book = Book.query.get_or_404(book_id)
+    if not _book_visible(book, g.opds_user):
+        return Response('Not Found', 404)
+    cp = (book.cover_path or '').strip()
+    if not cp:
+        return Response('Not Found', 404)
+    if os.path.isabs(cp):
+        p = cp if os.path.exists(cp) else None
+    else:
+        static_base = os.path.abspath(str(current_app.static_folder or 'static'))
+        p = _safe_join(static_base, cp.lstrip('/'))
+        if p and not os.path.exists(p):
+            p = _safe_join(str(current_app.config['BOOKS_DIR']), cp.lstrip('/'))
+    if not p or not os.path.exists(p) or not os.path.isfile(p):
+        return Response('Not Found', 404)
+    return send_file(p, mimetype='image/jpeg')
+
+
 @bp.route('/opds/download/<int:book_id>')
 @_opds_auth
 def opds_download(book_id):
     book = Book.query.get_or_404(book_id)
     if not _book_visible(book, g.opds_user):
         return Response('Not Found', 404)
-    base = str(current_app.config['BOOKS_DIR'])
-    path = _safe_join(base, book.relative_path) or _safe_join(base, book.filename)
-    if not path or not os.path.exists(path):
+    path = _resolve_book_file(book)
+    if not path:
         return Response('Not Found', 404)
-    ext = (book.file_type or os.path.splitext(book.filename or '')[1].lstrip('.') or '').lower()
+    ext = _book_ext(book)
     safe_title = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', (book.title or book.filename or 'book').strip())
     dl_name = ('%s.%s' % (safe_title, ext)) if ext else safe_title
     return send_file(path, as_attachment=True, download_name=dl_name,
                      mimetype=MIME.get(ext, 'application/octet-stream'))
 
 
+# ── Legado（阅读 3.0）兼容层 ──────────────────────────────────────────
+# Legado 用 Jsoup 按 HTML 解析书源页面，直接喂 Atom XML 会丢 <title>/<link> 节点，
+# 因此单独输出结构清晰、CSS 选择器稳定的 HTML 视图，书源 JSON 由 /opds/legado/booksource.json 下发。
+
+def _html_page(title, body):
+    return Response(
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>%s</title></head>'
+        '<body>%s</body></html>' % (_xesc(title), body),
+        mimetype='text/html',
+    )
+
+
+def _legado_books_html(books):
+    items = []
+    for b in books:
+        cov = _cover_url(b)
+        cat = b.category.name if b.category else ''
+        items.append(
+            '<div class="book-item">'
+            '<a class="book-link" href="%s"><span class="book-name">%s</span></a>'
+            '<span class="book-author">%s</span>'
+            '<span class="book-intro">%s</span>'
+            '%s'
+            '</div>' % (
+                _xesc(_abs('/opds/legado/book/%d' % b.id)),
+                _xesc(b.title or b.filename or ('Book %d' % b.id)),
+                _xesc(b.author or '未知作者'),
+                _xesc(cat),
+                ('<img class="book-cover" src="%s"/>' % _xesc(cov)) if cov else '',
+            )
+        )
+    return '<div class="book-list">%s</div>' % ''.join(items)
+
+
+def _legado_query(query, title):
+    page, per_page = _page_args()
+    query = _visibility_filter(query, g.opds_user)
+    books = query.order_by(Book.title.asc(), Book.id.asc()).offset((page - 1) * per_page).limit(per_page).all()
+    return _html_page(title, _legado_books_html(books))
+
+
+@bp.route('/opds/legado/booksource.json')
+@_opds_auth
+def legado_booksource():
+    """Legado「书源管理 → 网络导入」填此地址；带 Basic 访问时自动把该凭据写入书源 header。"""
+    auth = request.headers.get('Authorization', '')
+    if not auth.startswith('Basic '):
+        auth = ''
+    base = request.url_root.rstrip('/')
+    source = {
+        'bookSourceName': 'SweetReader 我的书库',
+        'bookSourceGroup': '自托管',
+        'bookSourceUrl': base,
+        'bookSourceType': 0,
+        'enabled': True,
+        'enabledExplore': True,
+        'header': json.dumps({'Authorization': auth}, ensure_ascii=False) if auth else '{}',
+        'searchUrl': base + '/opds/legado/search?q={{key}}',
+        'exploreUrl': ('全部书籍::' + base + '/opds/legado/catalog?page={{page}}\n'
+                       + '最近添加::' + base + '/opds/legado/recent'),
+        'ruleSearch': json.dumps({
+            'bookList': '@css:.book-item',
+            'name': '@css:.book-name@text',
+            'author': '@css:.book-author@text',
+            'bookUrl': '@css:.book-link@href',
+            'intro': '@css:.book-intro@text',
+            'coverUrl': '@css:.book-cover@src',
+        }, ensure_ascii=False),
+        'ruleExplore': json.dumps({
+            'bookList': '@css:.book-item',
+            'name': '@css:.book-name@text',
+            'author': '@css:.book-author@text',
+            'bookUrl': '@css:.book-link@href',
+            'intro': '@css:.book-intro@text',
+            'coverUrl': '@css:.book-cover@src',
+        }, ensure_ascii=False),
+        'ruleBookInfo': json.dumps({
+            'name': '@css:h1@text',
+            'author': '@css:#author@text',
+            'intro': '@css:#intro@text',
+            'coverUrl': '@css:#cover@src',
+            'tocUrl': '@css:#toc@href',
+        }, ensure_ascii=False),
+        'ruleToc': json.dumps({
+            'chapterList': '@css:a.chapter',
+            'chapterName': '@css:text',
+            'chapterUrl': '@css:href',
+        }, ensure_ascii=False),
+        'ruleContent': json.dumps({
+            'content': '@css:#content@text',
+        }, ensure_ascii=False),
+        'weight': 0,
+        'customOrder': 0,
+        'lastUpdateTime': 0,
+        'bookSourceComment': 'SweetReader OPDS 兼容书源；TXT 在线全文，EPUB/PDF 等请下载后阅读',
+    }
+    return Response(json.dumps([source], ensure_ascii=False, indent=2),
+                    mimetype='application/json')
+
+
+@bp.route('/opds/legado/search')
+@_opds_auth
+def legado_search():
+    kw = (request.args.get('q') or '').strip()[:100]
+    books = []
+    if kw:
+        like = '%' + kw.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+        q = Book.query.filter(
+            db.or_(Book.title.ilike(like, escape='\\'), Book.author.ilike(like, escape='\\'))
+        )
+        books = _visibility_filter(q, g.opds_user).order_by(Book.title.asc()).limit(100).all()
+    return _html_page('搜索：%s' % kw, _legado_books_html(books))
+
+
+@bp.route('/opds/legado/catalog')
+@_opds_auth
+def legado_catalog():
+    return _legado_query(Book.query, '全部书籍')
+
+
+@bp.route('/opds/legado/recent')
+@_opds_auth
+def legado_recent():
+    q = _visibility_filter(Book.query, g.opds_user)
+    books = q.order_by(Book.id.desc()).limit(50).all()
+    return _html_page('最近添加', _legado_books_html(books))
+
+
+@bp.route('/opds/legado/book/<int:book_id>')
+@_opds_auth
+def legado_book(book_id):
+    book = Book.query.get_or_404(book_id)
+    if not _book_visible(book, g.opds_user):
+        return Response('Not Found', 404)
+    title = book.title or book.filename or ('Book %d' % book.id)
+    cov = _cover_url(book)
+    cat = book.category.name if book.category else ''
+    body = (
+        '<h1>%s</h1>'
+        '<p id="author">%s</p>'
+        '<p id="intro">%s%s</p>'
+        '%s'
+        '<a id="toc" href="%s">目录</a>'
+        '<a id="download" href="%s">下载原文件</a>'
+    ) % (
+        _xesc(title),
+        _xesc(book.author or '未知作者'),
+        _xesc(cat + ' · ' if cat else ''),
+        _xesc(book.description or ''),
+        ('<img id="cover" src="%s"/>' % _xesc(cov)) if cov else '',
+        _xesc(_abs('/opds/legado/toc/%d' % book.id)),
+        _xesc(_abs('/opds/download/%d' % book.id)),
+    )
+    return _html_page(title, body)
+
+
+@bp.route('/opds/legado/toc/<int:book_id>')
+@_opds_auth
+def legado_toc(book_id):
+    book = Book.query.get_or_404(book_id)
+    if not _book_visible(book, g.opds_user):
+        return Response('Not Found', 404)
+    body = '<div class="chapter-list"><a class="chapter" href="%s">全文</a></div>' % _xesc(
+        _abs('/opds/legado/content/%d' % book.id))
+    return _html_page('目录', body)
+
+
+def _decode_text(raw):
+    for enc in ('utf-8-sig', 'gb18030', 'utf-8'):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode('utf-8', 'replace')
+
+
+@bp.route('/opds/legado/content/<int:book_id>')
+@_opds_auth
+def legado_content(book_id):
+    book = Book.query.get_or_404(book_id)
+    if not _book_visible(book, g.opds_user):
+        return Response('Not Found', 404)
+    ext = _book_ext(book)
+    dl = _abs('/opds/download/%d' % book.id)
+    if ext not in TEXT_EXTS:
+        msg = ('本书为 %s 格式，Legado 不支持在线渲染此类正文。'
+               '请点下方链接下载后，用 Readest / KOReader 等阅读器打开。') % (ext.upper() or '未知')
+        body = '<div id="content">%s\n<a href="%s">下载原文件</a></div>' % (_xesc(msg), _xesc(dl))
+        return _html_page('正文', body)
+    path = _resolve_book_file(book)
+    if not path:
+        return _html_page('正文', '<div id="content">文件不存在或已移动</div>')
+    size = os.path.getsize(path)
+    if size > MAX_LEGADO_TEXT:
+        msg = '本书 %d 字节，超过在线全文上限，请下载后本地阅读。' % size
+        body = '<div id="content">%s\n<a href="%s">下载原文件</a></div>' % (_xesc(msg), _xesc(dl))
+        return _html_page('正文', body)
+    with open(path, 'rb') as f:
+        text = _decode_text(f.read())
+    body = '<div id="content">%s</div>' % _xesc(text)
+    return _html_page('正文', body)
+
+
 PLUGIN = Plugin(
     id='opds_catalog',
     name='OPDS 书库订阅',
-    description='提供 OPDS 目录（/opds/），支持 KOReader、Readest、Koodo 等阅读 App 直接浏览、搜索和下载书库。支持网页登录或用户名密码认证。',
-    version='1.0.0',
+    description=('提供 OPDS 目录（/opds/）与 Legado 书源（/opds/legado/booksource.json），'
+                 '兼容 KOReader、Readest、Koodo、静读天下、阅读 3.0 等阅读 App；'
+                 '支持网页登录或用户名密码认证。'),
+    version='1.1.0',
     author='',
-    homepage=[PluginEntry(label='OPDS 订阅', url='/opds/', order=90, show_on_homepage=False)],
-    admin_nav=[{'label': 'OPDS 订阅', 'url': '/opds/'}],
+    homepage=[
+        PluginEntry(label='OPDS 订阅', url='/opds/', order=90, show_on_homepage=False),
+        PluginEntry(label='Legado 书源', url='/opds/legado/booksource.json', order=91, show_on_homepage=False),
+    ],
+    admin_nav=[
+        {'label': 'OPDS 订阅', 'url': '/opds/'},
+        {'label': 'Legado 书源', 'url': '/opds/legado/booksource.json'},
+    ],
     blueprint=bp,
     enabled_by_default=True,
 )

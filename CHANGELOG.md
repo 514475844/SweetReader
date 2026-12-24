@@ -2,6 +2,25 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
+## [2.13] - 2026-12-24
+
+阅读 App 兼容性增强版本。OPDS 插件升级至 1.1.0，补齐 Legado（阅读 3.0）书源与标准 OPDS 封面元数据。
+
+### 新增功能
+
+- **Legado（阅读 3.0）书源**：新增 `/opds/legado/booksource.json`，可直接用于「书源管理 → 网络导入」；
+  带 HTTP Basic 访问时自动把该凭据写入书源请求头，无需手工拼装认证。
+- **Legado HTML 视图**：`/opds/legado/search`、`/opds/legado/catalog`、`/opds/legado/recent`、
+  `/opds/legado/book/<id>`、`/opds/legado/toc/<id>`、`/opds/legado/content/<id>`；
+  TXT / Markdown 等文本格式可在线阅读全文（自动 UTF-8 / GB18030 解码，单本上限 4MB），
+  EPUB / PDF 等非文本格式给出原文件下载入口。
+- **标准 OPDS 增强**：书目条目新增封面链接（`/opds/cover/<id>`）与 `dc:language`，提升 KOReader / Readest 等客户端的封面与元数据展示。
+
+### 说明
+
+- 仍只改插件，不动主程序；老部署把新版 `opds_catalog.py` 放入 `instance/plugins/` 并重启即可。
+- 阅读 App 内产生的阅读进度不回写 SweetReader 网页，两边各自记录。
+
 ## [2.12] - 2026-12-23
 
 OPDS 书库订阅版本。新增随包 OPDS 插件，阅读 App 可直接接书库。
