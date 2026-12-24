@@ -124,11 +124,3 @@ class BookUtils:
             return str(cover_path)
         except Exception as e:
             return None
-
-    @staticmethod
-    def extract_docx_to_html(file_path):
-        return {'success': False, 'error': 'DOCX 支持需要安装 python-docx'}
-
-    @staticmethod
-    def extract_doc_text(file_path):
-        return {'success': False, 'error': 'DOC 支持需要安装 antiword'}

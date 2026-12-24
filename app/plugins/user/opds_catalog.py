@@ -97,8 +97,18 @@ TEXT_EXTS = {'txt', 'md', 'html', 'htm', 'text'}
 MAX_LEGADO_TEXT = 4 * 1024 * 1024  # 单本 TXT 在线正文上限，超出提示下载
 
 
+def _app_token(user):
+    """由 SECRET_KEY 与用户凭据派生的阅读 App 专用令牌（不暴露明文密码）。"""
+    import hashlib
+    import hmac
+    secret = str(current_app.config.get('SECRET_KEY', '')).encode('utf-8')
+    msg = ('opds:%s:%s:%s' % (user.id, user.username, user.password_hash)).encode('utf-8')
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
 def _opds_auth(fn):
-    """已登录会话或 HTTP Basic 均可访问；否则 401 并提示 Basic 认证。"""
+    """已登录会话或 HTTP Basic（密码或派生令牌）均可访问；否则 401。"""
+    import hmac
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if current_user.is_authenticated:
@@ -113,7 +123,8 @@ def _opds_auth(fn):
                 username = password = ''
             if username:
                 u = User.query.filter_by(username=username).first()
-                if u and u.is_active and u.check_password(password):
+                if u and u.is_active and (u.check_password(password)
+                                          or hmac.compare_digest(str(password), _app_token(u))):
                     g.opds_user = u
                     return fn(*args, **kwargs)
         return Response('Unauthorized', 401, {
@@ -361,7 +372,14 @@ def opds_cover(book_id):
     if not cp:
         return Response('Not Found', 404)
     if os.path.isabs(cp):
-        p = cp if os.path.exists(cp) else None
+        # 绝对路径也必须落在 static 或书库目录内，防止 DB 路径污染读取任意文件
+        roots = [os.path.abspath(str(current_app.static_folder or 'static')),
+                 os.path.abspath(str(current_app.config['BOOKS_DIR']))]
+        try:
+            real = os.path.realpath(cp)
+            p = real if any(real == r or real.startswith(r + os.sep) for r in roots) else None
+        except Exception:
+            p = None
     else:
         static_base = os.path.abspath(str(current_app.static_folder or 'static'))
         p = _safe_join(static_base, cp.lstrip('/'))
@@ -432,10 +450,16 @@ def _legado_query(query, title):
 @bp.route('/opds/legado/booksource.json')
 @_opds_auth
 def legado_booksource():
-    """Legado「书源管理 → 网络导入」填此地址；带 Basic 访问时自动把该凭据写入书源 header。"""
+    """Legado「书源管理 → 网络导入」填此地址；自动把可用认证凭据写入书源 header。
+    Basic 访问沿用原凭据；会话 Cookie 访问则写入派生的只读令牌，避免明文密码外泄。"""
     auth = request.headers.get('Authorization', '')
     if not auth.startswith('Basic '):
-        auth = ''
+        u = getattr(g, 'opds_user', None)
+        if u is not None:
+            cred = base64.b64encode(('%s:%s' % (u.username, _app_token(u))).encode('utf-8')).decode('ascii')
+            auth = 'Basic ' + cred
+        else:
+            auth = ''
     base = request.url_root.rstrip('/')
     # 发现页把有书分类做成「书单」入口，前 12 个分类按藏书量排序
     cats = (Category.query.filter(Category.book_count > 0)

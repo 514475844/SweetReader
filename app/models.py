@@ -56,9 +56,9 @@ class InviteCode(db.Model):
 
     @staticmethod
     def generate_code():
-        import string, random
+        import string, secrets
         chars = string.ascii_uppercase + string.digits
-        return ''.join(random.choices(chars, k=18))
+        return ''.join(secrets.choice(chars) for _ in range(18))
 
     @staticmethod
     def create_for_email(email, admin_id=None, days_valid=7):
@@ -313,8 +313,6 @@ def disable_weak_password_accounts():
         admin_ids = [u.id for u in users if u.is_admin and u.is_active]
         disabled = []
         for u in users:
-            if u.username == BOOTSTRAP_ADMIN_USERNAME:
-                continue
             if len(admin_ids) <= 1 and u.is_admin and u.is_active:
                 continue  # 别把自己锁在门外
             for weak in WEAK_PASSWORDS:

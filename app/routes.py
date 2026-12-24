@@ -1,5 +1,5 @@
 from flask import (Blueprint, render_template, request, jsonify, send_file, redirect, url_for,
-                   flash, current_app, make_response, session, abort, g)
+                   flash, current_app, make_response, session, abort, g, Response)
 from flask_login import login_user, logout_user, login_required, current_user
 from pathlib import Path
 from datetime import datetime, timedelta, date
@@ -35,9 +35,18 @@ bp = Blueprint('main', __name__)
 # 背景：删除插件时把 '..' 当成插件名，可拼出整个数据目录并递归删除；
 #       分类名 / 书籍相对路径同样缺少越界校验。以下助手集中收口。
 
+def _like_literal(value):
+    """转义 LIKE 通配符 % _ \\，避免用户输入 % 命中全表。"""
+    return str(value or '').replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
 def _like_prefix(value):
     """把字面前缀转成 LIKE 模式：转义 % _ \，避免分类名里的通配符误伤无辜记录。"""
-    return str(value or '').replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+    return _like_literal(value) + '%'
+
+
+def _like_contains(value):
+    return '%' + _like_literal(value) + '%'
 
 
 def _safe_join(base, rel):
@@ -225,6 +234,7 @@ def _block_ghost_plugin_routes():
 
 _decode_cache = {}                  # key -> (text)
 _decode_cache_order = []
+_decode_cache_lock = threading.RLock()
 
 
 def _decode_strict_or_none(raw, enc):
@@ -288,7 +298,8 @@ def decode_book_text(file_path):
     """读文件并按探测到的编码解码，只解一次；结果进一个小缓存，重复打开秒开。"""
     st = os.stat(file_path)
     key = (str(file_path), st.st_mtime, st.st_size)
-    hit = _decode_cache.get(key)
+    with _decode_cache_lock:
+        hit = _decode_cache.get(key)
     if hit is not None:
         return hit
 
@@ -302,10 +313,11 @@ def decode_book_text(file_path):
         text = raw.decode(encoding, errors='replace')
 
     if len(text) <= DECODE_CACHE_MAX_CHARS:
-        _decode_cache[key] = text
-        _decode_cache_order.append(key)
-        while len(_decode_cache_order) > DECODE_CACHE_MAX_ITEMS:
-            _decode_cache.pop(_decode_cache_order.pop(0), None)
+        with _decode_cache_lock:
+            _decode_cache[key] = text
+            _decode_cache_order.append(key)
+            while len(_decode_cache_order) > DECODE_CACHE_MAX_ITEMS:
+                _decode_cache.pop(_decode_cache_order.pop(0), None)
     return text
 
 def fix_bom(raw_bytes):
@@ -704,8 +716,9 @@ def api_books():
     if fmt:
         query = query.filter(Book.file_type.in_(_file_type_variants(fmt)))
     if keyword:
-        like = '%%%s%%' % keyword
-        query = query.filter(db.or_(Book.title.ilike(like), Book.author.ilike(like)))
+        like = _like_contains(keyword)
+        query = query.filter(db.or_(Book.title.ilike(like, escape='\\'),
+                                    Book.author.ilike(like, escape='\\')))
     query = _visibility_filter(query, current_user)
 
     total = query.count()
@@ -871,7 +884,58 @@ def pdf_reader():
 def _doc_esc(t):
     if not t:
         return ''
-    return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    return (t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+             .replace('"', '&quot;').replace("'", '&#39;'))
+
+
+def _safe_href(escaped_url):
+    """校验已经过 _doc_esc 的 URL，禁止脚本/数据协议。"""
+    import html as std_html
+    u = (escaped_url or '').strip()
+    dec = std_html.unescape(u).strip().lower()
+    if dec.startswith(('javascript:', 'vbscript:', 'data:', 'file:')):
+        return '#'
+    return u
+
+
+def _sanitize_html_book(raw):
+    """清洗上传的 HTML 书：只保留安全阅读标签，剥离脚本与危险属性。"""
+    try:
+        import html as std_html
+        from lxml import html as lhtml
+        doc = lhtml.document_fromstring(raw)
+        body = doc.body if doc.body is not None else doc
+        drop = {'script', 'style', 'iframe', 'frame', 'frameset', 'object',
+                'embed', 'applet', 'base', 'meta', 'link', 'form', 'input',
+                'button', 'select', 'textarea', 'svg', 'math', 'canvas',
+                'template', 'noscript', 'audio', 'video', 'source'}
+        for el in list(body.iter()):
+            try:
+                tag = (el.tag or '').lower()
+                if tag in drop:
+                    el.drop_tree()
+                    continue
+                for attr in list(el.attrib):
+                    name = attr.lower()
+                    if name.startswith('on'):
+                        del el.attrib[attr]
+                        continue
+                    if name in ('href', 'src', 'action', 'xlink:href', 'background', 'poster'):
+                        val = std_html.unescape(el.attrib[attr]).strip().lower()
+                        if val.startswith(('javascript:', 'vbscript:', 'data:', 'file:')):
+                            del el.attrib[attr]
+                    elif name == 'style':
+                        val = el.attrib[attr].lower()
+                        if 'url(' in val or 'expression(' in val or '@import' in val:
+                            del el.attrib[attr]
+            except Exception:
+                continue
+        inner = (body.text or '') + ''.join(
+            lhtml.tostring(c, encoding='unicode', method='html')
+            for c in body.iterchildren())
+        return inner
+    except Exception:
+        return '<pre style="white-space:pre-wrap;word-break:break-word">' + _doc_esc(raw[:500000]) + '</pre>'
 
 
 def _docx_to_html(path):
@@ -947,6 +1011,9 @@ def _doc_reader_html(inner_html, book_id):
     page = (
         '<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        'style-src \'unsafe-inline\'; img-src data: https: http:; font-src data:; '
+        'script-src \'unsafe-inline\'; connect-src \'none\'; base-uri \'none\'; form-action \'none\'">'
         '<style>'
         ':root{--bg:#f5f0eb;--fg:#2a2a2a;--link:#8a6db8;--fs:17px;--ls:2.0;--bright:1}'
         'html,body{margin:0;background:var(--bg);color:var(--fg)}'
@@ -981,9 +1048,8 @@ def _doc_reader_html(inner_html, book_id):
         'window.addEventListener("scroll",function(){clearTimeout(tm);tm=setTimeout(function(){'
         'var h=document.documentElement.scrollHeight-window.innerHeight;'
         'var p=h>0?Math.min(100,Math.round(window.scrollY/h*100)):0;'
-        'if(p-last>=2){last=p;try{fetch("/api/progress/"+bid,{method:"POST",credentials:"same-origin",'
-        'headers:{"Content-Type":"application/json"},body:JSON.stringify({progress:p/100,location:p})})'
-        '.catch(function(){});}catch(_){}}};400);});'
+        'if(p-last>=2){last=p;try{parent.postMessage({type:"sr-embed-progress",bid:bid,progress:p/100,location:p},"*");}'
+        'catch(_){}}};400);});'
         '})();'
         '</script></body></html>'
     )
@@ -1016,7 +1082,9 @@ def _markdown_to_html(path):
         t = re.sub(r'`([^`]+)`', r'<code>\1</code>', t)
         t = re.sub(r'\*\*([^*]+)\*\*', r'<strong>\1</strong>', t)
         t = re.sub(r'(?<!\*)\*([^*\n]+)\*(?!\*)', r'<em>\1</em>', t)
-        t = re.sub(r'\[([^\]]+)\]\(([^)\s]+)\)', r'<a href="\2" target="_blank" rel="noopener">\1</a>', t)
+        t = re.sub(r'\[([^\]]+)\]\(([^)\s]+)\)',
+                   lambda m: '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>'
+                   % (_safe_href(m.group(2)), m.group(1)), t)
         return t
 
     i = 0
@@ -1162,41 +1230,47 @@ def get_book_content(book_id):
     if ext == '.docx':
         try:
             return Response(_doc_reader_html(_docx_to_html(file_path), book_id),
-                            mimetype='text/html; charset=utf-8')
+                            mimetype='text/html')
         except Exception:
             pass
     if ext == '.doc':
-        return Response(_doc_fallback_html(book_id), mimetype='text/html; charset=utf-8')
+        return Response(_doc_fallback_html(book_id), mimetype='text/html')
     # ---- 其它文本类格式：转 HTML 后经 doc iframe 阅读 ----
     if ext in ('.md', '.markdown'):
         try:
             return Response(_doc_reader_html(_markdown_to_html(str(file_path)), book_id),
-                            mimetype='text/html; charset=utf-8')
+                            mimetype='text/html')
         except Exception:
             pass
     if ext == '.fb2':
         try:
             return Response(_doc_reader_html(_fb2_to_html(str(file_path)), book_id),
-                            mimetype='text/html; charset=utf-8')
+                            mimetype='text/html')
         except Exception:
             pass
     if ext == '.rtf':
         try:
             html = '<pre style="white-space:pre-wrap;word-break:break-word;font-family:inherit;line-height:1.9;margin:0;">' + _doc_esc(_rtf_to_text(str(file_path))) + '</pre>'
-            return Response(_doc_reader_html(html, book_id), mimetype='text/html; charset=utf-8')
+            return Response(_doc_reader_html(html, book_id), mimetype='text/html')
         except Exception:
             pass
     if ext == '.odt':
         try:
             return Response(_doc_reader_html(_odt_to_html(str(file_path)), book_id),
-                            mimetype='text/html; charset=utf-8')
+                            mimetype='text/html')
         except Exception:
             pass
     if ext in ('.html', '.htm', '.xhtml', '.mhtml'):
         try:
             with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
                 raw = f.read()
-            return Response(_doc_reader_html(raw, book_id), mimetype='text/html; charset=utf-8')
+            resp = Response(_doc_reader_html(_sanitize_html_book(raw), book_id),
+                            mimetype='text/html')
+            resp.headers['Content-Security-Policy'] = (
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; "
+                "font-src data:; script-src 'unsafe-inline'; connect-src 'none'; "
+                "base-uri 'none'; form-action 'none'")
+            return resp
         except Exception:
             pass
 
@@ -1209,8 +1283,7 @@ def get_book_content(book_id):
         # 解码出大量替换符 => 实为二进制文件，退回原始文件
         if text.count('\ufffd') > max(5, len(text) // 50):
             return send_file(file_path)
-        from flask import Response
-        resp = Response(text, mimetype='text/plain; charset=utf-8')
+        resp = Response(text, mimetype='text/plain')
         resp.headers['Cache-Control'] = 'private, max-age=300'
         return resp
     except Exception as e:
@@ -1239,8 +1312,9 @@ def category_view(category_path):
     query = Book.query.filter_by(category_id=category.id)
     query = _visibility_filter(query, current_user)
     if q:
-        query = query.filter(db.or_(Book.title.ilike('%' + q + '%'),
-                                    Book.author.ilike('%' + q + '%')))
+        like = _like_contains(q)
+        query = query.filter(db.or_(Book.title.ilike(like, escape='\\'),
+                                    Book.author.ilike(like, escape='\\')))
     total = query.count()
     books = (query.order_by(Book.title.asc())
              .offset((page - 1) * per_page).limit(per_page).all())
@@ -1324,13 +1398,13 @@ def scan_progress():
     })
 
 
-@bp.route('/admin/sync', methods=['GET', 'POST'])
+@bp.route('/admin/sync', methods=['POST'])
 @login_required
 def sync_categories():
     """[B3] 启动后台扫描，立即返回（不再阻塞 20 分钟）。
 
-    [B8] 恢复 GET 支持：浏览器直接敲 URL 也能触发，
-    前端两处调用都是 POST，两者行为一致。
+    只允许 POST：GET 触发后台写操作会被第三方页面 / 预取链接滥用，
+    前端两处调用均为 POST。
     """
     if not current_user.is_admin:
         return jsonify({'success': False, 'error': '需要管理员权限'}), 403
@@ -1397,8 +1471,9 @@ def admin_users():
 
     query = User.query
     if q:
-        like = '%' + q + '%'
-        query = query.filter(db.or_(User.username.like(like), User.email.like(like)))
+        like = _like_contains(q)
+        query = query.filter(db.or_(User.username.like(like, escape='\\'),
+                                    User.email.like(like, escape='\\')))
     if role == 'admin':
         query = query.filter_by(is_admin=True)
     elif role == 'sub':
@@ -1575,8 +1650,9 @@ def admin_logs():
     logs = []
     try:
         log_path = Path(current_app.config.get('LOGS_DIR', '/app/logs')) / 'actions.log'
-        with open(log_path, 'r', encoding='utf-8') as f:
-            logs = f.readlines()[-100:]
+        from collections import deque
+        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+            logs = list(deque(f, maxlen=100))
     except FileNotFoundError:
         pass
     logs = [line.strip() for line in logs if line.strip()]
@@ -1613,15 +1689,22 @@ def export_reading_csv():
             .group_by(Book.id).yield_per(1000))
     import csv
     from io import StringIO
-    buf = StringIO()
-    w = csv.writer(buf)
-    w.writerow(['book_id', 'title', 'author', 'file_type', 'read_count', 'readers', 'max_progress', 'last_read'])
-    for r in rows:
-        w.writerow([r.id, r.title or '', r.author or '', r.file_type or '',
-                    r.read_count or 0, int(r[5] or 0), round(float(r[6] or 0), 3),
-                    r[7].isoformat() if r[7] else ''])
-    resp = make_response(buf.getvalue())
-    resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
+
+    def _csv_rows():
+        buf = StringIO()
+        w = csv.writer(buf)
+        w.writerow(['book_id', 'title', 'author', 'file_type', 'read_count',
+                    'readers', 'max_progress', 'last_read'])
+        yield buf.getvalue()
+        buf.seek(0); buf.truncate(0)
+        for r in rows:
+            w.writerow([r.id, r.title or '', r.author or '', r.file_type or '',
+                        r.read_count or 0, int(r[5] or 0), round(float(r[6] or 0), 3),
+                        r[7].isoformat() if r[7] else ''])
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
+
+    resp = Response(_csv_rows(), mimetype='text/csv; charset=utf-8')
     resp.headers['Content-Disposition'] = 'attachment; filename="reading_stats.csv"'
     return resp
 
@@ -1786,9 +1869,54 @@ def user_theme():
         db.session.commit()
     if request.method == 'POST':
         data = request.json or {}
-        for key in ['theme', 'font_size', 'line_spacing', 'page_margin', 'language', 'detail_mode', 'recommend', 'immersive', 'font_family', 'text_align', 'page_color', 'image_hide', 'brightness', 'bg_texture', 'text_color', 'accent_color']:
-            if key in data:
-                setattr(theme, key, data[key])
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'message': '参数不合法'}), 400
+        int_ranges = {'font_size': (10, 36), 'page_margin': (0, 200), 'brightness': (30, 150)}
+        float_ranges = {'line_spacing': (1.0, 3.5)}
+        enums = {
+            'theme': ('default', 'dark', 'sepia', 'eye'),
+            'language': ('zh', 'en'),
+            'font_family': ('', 'serif', 'sans', 'kai'),
+            'text_align': ('left', 'justify', 'center'),
+            'bg_texture': ('', 'grid', 'dots', 'lines', 'paper'),
+        }
+        bools = ('detail_mode', 'recommend', 'immersive', 'image_hide', 'bookshelf_public')
+        colors = ('page_color', 'text_color', 'accent_color')
+        for key in list(int_ranges) + list(float_ranges) + list(enums) + list(bools) + list(colors):
+            if key not in data:
+                continue
+            val = data[key]
+            if key in int_ranges:
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError
+                    n = int(val)
+                    lo, hi = int_ranges[key]
+                    if lo <= n <= hi:
+                        setattr(theme, key, n)
+                except (TypeError, ValueError):
+                    pass
+            elif key in float_ranges:
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError
+                    f = float(val)
+                    lo, hi = float_ranges[key]
+                    if lo <= f <= hi:
+                        setattr(theme, key, f)
+                except (TypeError, ValueError):
+                    pass
+            elif key in enums:
+                if isinstance(val, str) and val in enums[key]:
+                    setattr(theme, key, val)
+            elif key in bools:
+                if isinstance(val, bool):
+                    setattr(theme, key, val)
+                elif isinstance(val, str) and val.lower() in ('0', '1', 'true', 'false'):
+                    setattr(theme, key, val.lower() in ('1', 'true'))
+            elif key in colors:
+                if isinstance(val, str) and (val == '' or re.fullmatch(r'#[0-9a-fA-F]{6}', val)):
+                    setattr(theme, key, val)
         if 'custom_css' in data:
             theme.custom_css = _sanitize_user_css(data.get('custom_css'))
         # 统一主题命名（旧数据里的 light 与默认主题视为 default）
@@ -1926,6 +2054,9 @@ def api_library_overview():
 @bp.route('/api/progress/<int:book_id>', methods=['GET'])
 @login_required
 def get_progress(book_id):
+    book = Book.query.get(book_id)
+    if not _book_visible_or_404(book, current_user):
+        abort(404)
     progress = ReadingProgress.query.filter_by(
         user_id=current_user.id, 
         book_id=book_id
@@ -1942,9 +2073,9 @@ def get_progress(book_id):
 @bp.route('/api/progress/<int:book_id>', methods=['POST'])
 @login_required
 def save_progress(book_id):
-    # [FIX] 不存在的书不给写进度，避免留下悬空 reading_progress
-    if Book.query.get(book_id) is None:
-        return jsonify({'success': False, 'message': '书籍不存在'}), 404
+    # [FIX] 不存在的书或当前用户已隐藏的书不给写进度
+    if not _book_visible_or_404(Book.query.get(book_id), current_user):
+        abort(404)
     data = request.get_json(silent=True) or {}
     try:
         progress_value = float(data.get('progress') or 0)
@@ -1994,6 +2125,8 @@ def set_book_status(book_id):
     if status not in ('unread', 'reading', 'finished'):
         return jsonify({'success': False, 'message': '状态不合法'}), 400
     book = Book.query.get_or_404(book_id)
+    if not _book_visible_or_404(book, current_user):
+        abort(404)
     rec = ReadingProgress.query.filter_by(user_id=current_user.id, book_id=book.id).first()
     if not rec:
         rec = ReadingProgress(user_id=current_user.id, book_id=book.id, progress=0)
@@ -2141,8 +2274,8 @@ def toggle_favorite():
     book_id = data.get('book_id')
     if not book_id:
         return jsonify({'success': False, 'message': '缺少 book_id'}), 400
-    if not Book.query.get(book_id):
-        return jsonify({'success': False, 'message': '书籍不存在'}), 404
+    if not _book_visible_or_404(Book.query.get(book_id), current_user):
+        abort(404)
     rec = ReadingProgress.query.filter_by(user_id=current_user.id, book_id=book_id).first()
     if not rec:
         rec = ReadingProgress(user_id=current_user.id, book_id=book_id, progress=0, status='unread')
@@ -2156,6 +2289,8 @@ def toggle_favorite():
 @bp.route('/api/bookmarks/<int:book_id>', methods=['GET'])
 @login_required
 def api_list_bookmarks(book_id):
+    if not _book_visible_or_404(Book.query.get(book_id), current_user):
+        abort(404)
     marks = Bookmark.query.filter_by(
         user_id=current_user.id, book_id=book_id
     ).order_by(Bookmark.progress.asc()).all()
@@ -2178,8 +2313,8 @@ def api_add_bookmark():
     book_id = data.get('book_id')
     if not book_id:
         return jsonify({'success': False, 'message': '缺少 book_id'}), 400
-    if not Book.query.get(book_id):
-        return jsonify({'success': False, 'message': '书籍不存在'}), 404
+    if not _book_visible_or_404(Book.query.get(book_id), current_user):
+        abort(404)
 
     try:
         _mark_progress = float(data.get('progress') or 0)
@@ -2266,7 +2401,7 @@ def api_book(book_id):
         'author': book.author or '',
         'file_type': book.file_type,
         'file_size_str': BookUtils.format_file_size(book.file_size) if book.file_size else '0 B',
-        'path': book.relative_path or book.filename,
+        'path': (book.relative_path or book.filename) if current_user.is_admin else '',
         'category': book.category.name if book.category else '',
         'modified_time': book.modified_time.strftime('%Y-%m-%d %H:%M') if book.modified_time else '',
         'read_count': book.read_count or 0,
@@ -2295,8 +2430,8 @@ def _rename_book_file(book, new_title):
     old_rel = (book.relative_path or book.filename or '').strip()
     if not old_rel:
         return False, '没有记录文件路径', ''
-    src = os.path.join(books_dir, old_rel)
-    if not os.path.exists(src):
+    src = _safe_join(books_dir, old_rel)
+    if not src or not os.path.exists(src):
         return False, '磁盘上找不到原文件', ''
     ext = os.path.splitext(old_rel)[1] or ('.' + (book.file_type or 'txt'))
     safe = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', new_title).strip().strip('.')
@@ -2304,12 +2439,16 @@ def _rename_book_file(book, new_title):
         return False, '文件名不合法', ''
     d = os.path.dirname(old_rel)
     cand = os.path.join(d, safe + ext) if d else (safe + ext)
-    dst = os.path.join(books_dir, cand)
+    dst = _safe_join(books_dir, cand)
+    if not dst:
+        return False, '目标路径不合法', ''
     n = 2
     while os.path.exists(dst) and os.path.normcase(dst) != os.path.normcase(src):
         cand = (os.path.join(d, '%s (%d)%s' % (safe, n, ext)) if d
                 else ('%s (%d)%s' % (safe, n, ext)))
-        dst = os.path.join(books_dir, cand)
+        dst = _safe_join(books_dir, cand)
+        if not dst:
+            return False, '目标路径不合法', ''
         n += 1
     if os.path.normcase(dst) == os.path.normcase(src):
         return True, '文件名无需变更', ''
@@ -2576,7 +2715,7 @@ def api_admin_broken_fix_cats():
                 skipped.append({'id': cat.id, 'name': cat.name, 'msg': '无法还原且仍有内容，已跳过'})
                 continue
             # 无书无子分类：删掉磁盘上的空目录（仅当确实为空），再删分类
-            abs_dir = os.path.join(books_dir, old_path) if old_path else ''
+            abs_dir = _safe_join(books_dir, old_path) if old_path else ''
             try:
                 if abs_dir and os.path.isdir(abs_dir) and not os.listdir(abs_dir):
                     os.rmdir(abs_dir)
@@ -2597,8 +2736,8 @@ def api_admin_broken_fix_cats():
             continue
 
         msg_bits = []
-        abs_old = os.path.join(books_dir, old_path) if old_path else ''
-        abs_new = os.path.join(books_dir, new_path) if new_path else ''
+        abs_old = _safe_join(books_dir, old_path) if old_path else ''
+        abs_new = _safe_join(books_dir, new_path) if new_path else ''
         dir_moved = False
         if rename_dir and abs_old and abs_new and os.path.isdir(abs_old):
             if os.path.exists(abs_new):
@@ -3659,10 +3798,10 @@ def admin_export_batch():
     planned = []          # (book, 磁盘绝对路径)
     total_bytes = 0
     for b in books:
-        fp = books_dir / (b.relative_path or b.filename)
-        if not fp.exists():
-            fp = books_dir / b.filename
-        if not fp.exists():
+        _p = _safe_join(str(books_dir), b.relative_path or b.filename) or \
+             _safe_join(str(books_dir), b.filename)
+        fp = Path(_p) if _p else None
+        if not fp or not fp.exists() or not fp.is_file():
             missing.append({'id': b.id, 'title': b.title or b.filename})
             continue
         planned.append((b, fp))
@@ -3835,7 +3974,8 @@ def admin_books():
     q = request.args.get('q', '').strip()
     query = Book.query
     if q:
-        query = query.filter(Book.title.ilike('%' + q + '%') | Book.filename.ilike('%' + q + '%'))
+        like = _like_contains(q)
+        query = query.filter(Book.title.ilike(like, escape='\\') | Book.filename.ilike(like, escape='\\'))
     pagination = query.order_by(Book.id.desc()).paginate(page=page, per_page=30, error_out=False)
     return render_template('admin_books.html', books=pagination.items, page=page,
                            total=pagination.total, q=q,
@@ -4265,7 +4405,7 @@ def _purge_book(book, defer_files=False):
     调用方必须在 db.session.commit() 成功后调用 _flush_pending_deletes()，
     避免「文件已删但数据库回滚」造成书没了、记录还在的不一致。
     """
-    report = {'file_path': '', 'file_deleted': False, 'file_missing': False,
+    report = {'book_id': book.id, 'file_path': '', 'file_deleted': False, 'file_missing': False,
               'cover_deleted': False, 'progress_removed': 0, 'bookmarks_removed': 0,
               'permissions_removed': 0, 'errors': [], '_pending_files': []}
     books_dir = str(current_app.config['BOOKS_DIR'])
@@ -4279,7 +4419,7 @@ def _purge_book(book, defer_files=False):
         else:
             report['file_path'] = path
             if defer_files:
-                report['_pending_files'].append(path)
+                report['_pending_files'].append((path, 'book'))
             elif os.path.exists(path):
                 os.remove(path)
                 report['file_deleted'] = not os.path.exists(path)
@@ -4298,7 +4438,7 @@ def _purge_book(book, defer_files=False):
             cand = _safe_join(base, cp)
             if cand and os.path.exists(cand):
                 if defer_files:
-                    report['_pending_files'].append(cand)
+                    report['_pending_files'].append((cand, 'cover'))
                 else:
                     os.remove(cand)
                     report['cover_deleted'] = True
@@ -4327,14 +4467,18 @@ def _purge_book(book, defer_files=False):
 def _flush_pending_deletes(reports):
     """数据库提交成功后，统一删除延后的磁盘文件并回填报告。"""
     for rep in reports:
-        for path in rep.get('_pending_files', []):
+        for path, kind in rep.get('_pending_files', []):
             try:
                 if os.path.exists(path):
                     os.remove(path)
-                    if path == rep.get('file_path'):
+                    if kind == 'book':
                         rep['file_deleted'] = not os.path.exists(path)
-                    elif 'cover' in path:
+                        if not rep['file_deleted']:
+                            rep['errors'].append('磁盘文件删除失败：%s' % path)
+                    else:
                         rep['cover_deleted'] = True
+                elif kind == 'book':
+                    rep['file_missing'] = True
             except Exception as e:
                 rep['errors'].append('磁盘文件删除异常：%s' % e)
         rep['_pending_files'] = []
@@ -4389,9 +4533,18 @@ def admin_book_cover(book_id):
         db.session.commit()
         if old:
             try:
-                p = old if old.startswith('/') else str(base / old)
-                if os.path.exists(p):
-                    os.remove(p)
+                base_abs = os.path.abspath(str(base))
+                covers_dir = os.path.join(base_abs, 'covers')
+                rel = old.lstrip('/').replace('\\', '/')
+                if rel.startswith('covers/'):
+                    rel = rel[len('covers/'):]
+                p = _safe_join(covers_dir, rel) if rel else None
+                # 只允许删除本书名下的封面，防止 DB 路径污染删掉任意文件
+                if p:
+                    bn = os.path.basename(p)
+                    own = bn == ('%d.jpg' % book.id) or bn.startswith('custom_%d.' % book.id)
+                    if own and os.path.dirname(os.path.abspath(p)) == covers_dir and os.path.exists(p):
+                        os.remove(p)
             except Exception:
                 pass
         log_action(current_user, '清除书籍封面', '《%s》' % (book.title or book.filename))
@@ -4439,7 +4592,10 @@ def admin_books_merge():
                         'message': '仅支持 txt / md，不支持的书：' + '、'.join(bad[:3])}), 400
     books_dir = current_app.config['BOOKS_DIR']
     title = (data.get('title') or '').strip() or ('%s（合并）' % (books[0].title or books[0].filename))
-    first_abs = os.path.join(str(books_dir), books[0].relative_path or books[0].filename)
+    first_abs = (_safe_join(str(books_dir), books[0].relative_path or books[0].filename)
+                 or _safe_join(str(books_dir), books[0].filename))
+    if not first_abs:
+        return jsonify({'success': False, 'message': '源文件路径不合法'}), 400
     out_dir = os.path.dirname(first_abs)
     if not os.path.isdir(out_dir):
         return jsonify({'success': False, 'message': '目标目录不存在'}), 500
@@ -4457,8 +4613,9 @@ def admin_books_merge():
     try:
         with open(out_path, 'wb') as out:
             for b in books:
-                src = os.path.join(str(books_dir), b.relative_path or b.filename)
-                if not os.path.exists(src):
+                src = (_safe_join(str(books_dir), b.relative_path or b.filename)
+                       or _safe_join(str(books_dir), b.filename))
+                if not src or not os.path.exists(src) or not os.path.isfile(src):
                     continue
                 written += 1
                 out.write(('\n\n===== %s =====\n\n' % (b.title or b.filename)).encode('utf-8'))
@@ -4498,9 +4655,10 @@ def admin_books_merge():
     removed = 0
     if delete_sources:
         for b in books:
-            src = os.path.join(str(books_dir), b.relative_path or b.filename)
+            src = (_safe_join(str(books_dir), b.relative_path or b.filename)
+                   or _safe_join(str(books_dir), b.filename))
             try:
-                if os.path.exists(src):
+                if src and os.path.exists(src) and os.path.isfile(src):
                     os.remove(src)
             except Exception:
                 pass
@@ -4608,8 +4766,8 @@ def admin_books_invalid_delete():
     books_dir = str(current_app.config['BOOKS_DIR'])
     n = 0
     for b in books:
-        p = os.path.join(books_dir, b.relative_path or b.filename)
-        if os.path.exists(p):
+        p = _safe_join(books_dir, b.relative_path or b.filename)
+        if p and os.path.exists(p):
             continue
         db.session.delete(b)
         n += 1
@@ -4705,6 +4863,8 @@ def admin_books_batch():
         return jsonify({'success': False, 'message': '操作失败：' + str(e)}), 500
     if pending_reports:
         _flush_pending_deletes(pending_reports)  # DB 已落盘，此时删文件才安全
+        files_deleted = sum(1 for rep in pending_reports if rep.get('file_deleted'))
+        files_failed = [rep['book_id'] for rep in pending_reports if rep.get('errors')]
     _invalidate_tags_cache()  # 批量操作可能改了标签
     # 重算受影响分类的书本数
     for cid in touched:
@@ -4982,7 +5142,10 @@ def admin_book_split(book_id):
              'chars': s['chars'], 'hint': s['hint']} for s in plan]
     dry = data.get('dry_run', True)
     if isinstance(dry, str):
-        dry = dry.strip().lower() not in ('0', 'false', 'no', '')
+        # 默认只预览：空串/未知值一律按 true，仅显式 false/0/no/off 才写盘
+        dry = dry.strip().lower() not in ('0', 'false', 'no', 'off')
+    else:
+        dry = bool(dry)
     if dry:
         return jsonify({'success': True, 'dry_run': True, 'encoding': enc,
                         'book_id': book.id, 'source': book.filename,
@@ -5217,7 +5380,7 @@ def admin_category_rename(cat_id):
     cat.path = new_path
     old_prefix = (old_path + '/') if old_path else ''
     new_prefix = new_path + '/'
-    for child in Category.query.filter(Category.path.like(old_prefix + '%')).all():
+    for child in Category.query.filter(Category.path.like(_like_prefix(old_prefix), escape='\\')).all():
         child.path = new_prefix + child.path[len(old_prefix):]
     try:
         db.session.commit()
@@ -5263,7 +5426,7 @@ def admin_category_move(cat_id):
     old_prefix = old_path + '/'
     new_prefix = new_path + '/'
     delta = cat.level - old_level
-    for child in Category.query.filter(Category.path.like(old_prefix + '%')).all():
+    for child in Category.query.filter(Category.path.like(_like_prefix(old_prefix), escape='\\')).all():
         child.path = new_prefix + child.path[len(old_prefix):]
         child.level = child.level + delta
     try:
@@ -5302,7 +5465,8 @@ def admin_category_batch_move():
         if not c:
             continue
         moving_ids.add(c.id)
-        for ch in Category.query.filter(Category.path.like(c.path + '/%')).all():
+        for ch in Category.query.filter(
+                Category.path.like(_like_prefix(c.path + '/'), escape='\\')).all():
             moving_ids.add(ch.id)
     if new_parent_id in moving_ids:
         return jsonify({'success': False, 'message': '目标分类不能是待移动分类或其子分类'}), 400
@@ -5322,7 +5486,7 @@ def admin_category_batch_move():
         old_prefix = old_path + '/'
         new_prefix = new_path + '/'
         delta = c.level - old_level
-        for child in Category.query.filter(Category.path.like(old_prefix + '%')).all():
+        for child in Category.query.filter(Category.path.like(_like_prefix(old_prefix), escape='\\')).all():
             child.path = new_prefix + child.path[len(old_prefix):]
             child.level = child.level + delta
         results.append({'id': cid, 'ok': True, 'path': new_path})
@@ -5521,22 +5685,24 @@ def api_books_page():
     
     # 搜索（书名/作者/文件名/标签；搜索框占位文案承诺了标签，实际命中才不撒谎）
     if search:
+        like = _like_contains(search)
         query = query.filter(
             db.or_(
-                Book.title.ilike(f'%{search}%'),
-                Book.author.ilike(f'%{search}%'),
-                Book.filename.ilike(f'%{search}%'),
-                Book.tags.ilike(f'%{search}%')
+                Book.title.ilike(like, escape='\\'),
+                Book.author.ilike(like, escape='\\'),
+                Book.filename.ilike(like, escape='\\'),
+                Book.tags.ilike(like, escape='\\')
             )
         )
     
     # 标签筛选：按逗号分隔的整段匹配，避免子串误命中
     if tag:
+        t = _like_literal(tag)
         query = query.filter(db.or_(
             Book.tags == tag,
-            Book.tags.like(tag + ',%'),
-            Book.tags.like('%,' + tag + ',%'),
-            Book.tags.like('%,' + tag),
+            Book.tags.like(t + ',%', escape='\\'),
+            Book.tags.like('%,' + t + ',%', escape='\\'),
+            Book.tags.like('%,' + t, escape='\\'),
         ))
 
     # 阅读状态筛选：未读 / 在读 / 已读
@@ -5648,7 +5814,7 @@ def api_books_page():
             'file_type': b.file_type or '未知',
             'file_size_str': BookUtils.format_file_size(b.file_size) if b.file_size else '0 B',
             'file_size': b.file_size or 0,
-            'path': b.relative_path or b.filename,
+            'path': (b.relative_path or b.filename) if current_user.is_admin else '',
             'read_count': b.read_count or 0,
             'progress': round(prog_map[b.id][1] or 0, 4) if b.id in prog_map else 0,
             'status': _status_of(b),

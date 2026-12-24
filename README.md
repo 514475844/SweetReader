@@ -3,7 +3,7 @@
 **SweetReader** 是一个轻量级的自托管电子书阅读器，支持 EPUB、PDF、TXT、DOCX、MOBI 等
 多种格式。你可以把它部署在 NAS、软路由或任何 Linux 设备上，随时随地阅读自己的书库。
 
-当前版本：**2.13.1**（[更新日志](CHANGELOG.md)）
+当前版本：**2.14**（[更新日志](CHANGELOG.md)）
 
 ---
 

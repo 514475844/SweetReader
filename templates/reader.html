@@ -659,9 +659,9 @@ body.immersive .reader-guide, body.immersive .auto-pill { display: none !importa
         {% if ext == 'epub' %}
             <iframe id="srEmbedFrame" data-embed="epub" src="/epub-reader?id={{ book.id }}" title="EPUB 阅读器"></iframe>
         {% elif ext in ['pdf','md','markdown','fb2','rtf','odt','html','htm','xhtml','mhtml'] %}
-            <iframe id="srEmbedFrame" data-embed="doc" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>
+            <iframe id="srEmbedFrame" data-embed="doc" sandbox="allow-scripts" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>
         {% elif ext == 'doc' or ext == 'docx' %}
-            <iframe id="srEmbedFrame" data-embed="doc" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>
+            <iframe id="srEmbedFrame" data-embed="doc" sandbox="allow-scripts" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>
         {% elif ext == 'txt' %}
             <div id="txtContent" class="txt-content">加载中...</div>
         {% else %}
@@ -1095,12 +1095,21 @@ function srPushToEmbed() {
             brightness: currentBrightness,
             font_family: (ff && ff.value) || '',
             theme: (document.documentElement.style.getPropertyValue('--theme') || 'default').trim() || 'default'
-        }, window.location.origin);
+        }, '*');
     } catch (e) {}
 }
 // 内嵌阅读器（EPUB/文档）就绪后，把当前排版设置推过去
 window.addEventListener('message', function(e){
-    if(e.data && e.data.type === 'sr-embed-ready'){ srPushToEmbed(); }
+    var f = srEmbedFrame();
+    if(!e.data || !e.data.type || !f || e.source !== f.contentWindow) return;
+    if(e.data.type === 'sr-embed-ready'){ srPushToEmbed(); }
+    else if(e.data.type === 'sr-embed-progress' && e.data.bid){
+        fetch('/api/progress/' + e.data.bid, {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({progress: e.data.progress, location: e.data.location})
+        }).catch(function(){});
+    }
 });
 var DEFAULT_MARGIN = 30;
 var currentPageColor = '';

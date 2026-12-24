@@ -1,13 +1,26 @@
-from flask import Flask
+from flask import Flask, abort, request
 from flask_login import LoginManager
 from flask_migrate import Migrate
 from app.models import (db, User, ensure_schema, ensure_bootstrap_admin,
                         disable_weak_password_accounts)
+from urllib.parse import urlsplit
 import os
 import secrets
 from datetime import timedelta
 
 login_manager = LoginManager()
+
+
+def _origin_allowed(origin, host, trusted):
+    """判断 Origin/Referer 是否与本站同源。"""
+    try:
+        u = urlsplit(origin)
+    except Exception:
+        return False
+    if u.scheme not in ('http', 'https') or not u.netloc:
+        return False
+    netloc = u.netloc.lower()
+    return netloc == host.lower() or netloc in trusted
 
 
 def _resolve_secret_key(instance_path):
@@ -76,7 +89,38 @@ def create_app():
 
     @login_manager.user_loader
     def load_user(user_id):
-        return User.query.get(int(user_id))
+        try:
+            return User.query.get(int(user_id))
+        except (TypeError, ValueError):
+            return None
+
+    # CSRF 防护：所有写操作要求同源 Origin/Referer；
+    # 无来源头的请求仅放行 Basic 认证客户端（OPDS/Legado）与未携带会话 Cookie 的调用。
+    @app.before_request
+    def _csrf_origin_guard():
+        if request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return None
+        trusted = {h.strip().lower() for h in
+                   os.environ.get('TRUSTED_ORIGINS', '').split(',') if h.strip()}
+        host = request.host.lower()
+        if os.environ.get('TRUST_PROXY_HEADERS') == '1' and request.headers.get('X-Forwarded-Host'):
+            host = request.headers['X-Forwarded-Host'].split(',')[0].strip().lower()
+        origin = request.headers.get('Origin')
+        referer = request.headers.get('Referer')
+        if origin:
+            if not _origin_allowed(origin, host, trusted):
+                abort(403, description='跨站请求被拒绝')
+            return None
+        if referer:
+            if not _origin_allowed(referer, host, trusted):
+                abort(403, description='跨站请求被拒绝')
+            return None
+        if request.headers.get('Authorization', '').startswith('Basic '):
+            return None
+        if any(c in request.cookies for c in
+               ('sweetreader_session', 'remember_token', 'session')):
+            abort(403, description='缺少来源校验，请刷新页面后重试')
+        return None
 
     from app import routes
     app.register_blueprint(routes.bp)
