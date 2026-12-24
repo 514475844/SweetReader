@@ -437,6 +437,14 @@ def legado_booksource():
     if not auth.startswith('Basic '):
         auth = ''
     base = request.url_root.rstrip('/')
+    # 发现页把有书分类做成「书单」入口，前 12 个分类按藏书量排序
+    cats = (Category.query.filter(Category.book_count > 0)
+            .order_by(Category.book_count.desc(), Category.name.asc()).limit(12).all())
+    explore_parts = ['全部书籍::' + base + '/opds/legado/catalog?page={{page}}',
+                     '最近添加::' + base + '/opds/legado/recent']
+    for c in cats:
+        explore_parts.append('%s::%s/opds/legado/category/%d?page={{page}}' % (
+            c.name.replace('::', ' ').replace('\n', ' '), base, c.id))
     source = {
         'bookSourceName': 'SweetReader 我的书库',
         'bookSourceGroup': '自托管',
@@ -446,8 +454,7 @@ def legado_booksource():
         'enabledExplore': True,
         'header': json.dumps({'Authorization': auth}, ensure_ascii=False) if auth else '{}',
         'searchUrl': base + '/opds/legado/search?q={{key}}',
-        'exploreUrl': ('全部书籍::' + base + '/opds/legado/catalog?page={{page}}\n'
-                       + '最近添加::' + base + '/opds/legado/recent'),
+        'exploreUrl': '\n'.join(explore_parts),
         'ruleSearch': json.dumps({
             'bookList': '@css:.book-item',
             'name': '@css:.book-name@text',
@@ -514,6 +521,13 @@ def legado_recent():
     q = _visibility_filter(Book.query, g.opds_user)
     books = q.order_by(Book.id.desc()).limit(50).all()
     return _html_page('最近添加', _legado_books_html(books))
+
+
+@bp.route('/opds/legado/category/<int:cat_id>')
+@_opds_auth
+def legado_category(cat_id):
+    cat = Category.query.get_or_404(cat_id)
+    return _legado_query(Book.query.filter_by(category_id=cat.id), '分类：%s' % cat.name)
 
 
 @bp.route('/opds/legado/book/<int:book_id>')
