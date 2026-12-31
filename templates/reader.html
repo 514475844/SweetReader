@@ -658,7 +658,9 @@ body.immersive .reader-guide, body.immersive .auto-pill { display: none !importa
         {% set ext = book.filename.split('.')[-1].lower() %}
         {% if ext == 'epub' %}
             <iframe id="srEmbedFrame" data-embed="epub" src="/epub-reader?id={{ book.id }}" title="EPUB 阅读器"></iframe>
-        {% elif ext in ['pdf','md','markdown','fb2','rtf','odt','html','htm','xhtml','mhtml'] %}
+        {% elif ext == 'pdf' %}
+            <iframe id="srEmbedFrame" data-embed="pdf" src="/pdf-reader?id={{ book.id }}" title="PDF 阅读器"></iframe>
+        {% elif ext in ['md','markdown','fb2','rtf','odt','html','htm','xhtml','mhtml'] %}
             <iframe id="srEmbedFrame" data-embed="doc" sandbox="allow-scripts" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>
         {% elif ext == 'doc' or ext == 'docx' %}
             <iframe id="srEmbedFrame" data-embed="doc" sandbox="allow-scripts" src="/api/read/{{ book.id }}" title="文档阅读器"></iframe>

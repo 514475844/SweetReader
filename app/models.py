@@ -288,6 +288,7 @@ def ensure_schema():
 import os
 import secrets
 import string
+import threading
 
 
 # 首次启动引导管理员凭据（普通管理员，正常出现在用户列表）。
@@ -377,6 +378,9 @@ def ensure_bootstrap_admin():
         return None
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log_action(user, action, detail=''):
     """追加一条操作日志（失败时静默，不阻塞业务）。"""
     try:
@@ -386,7 +390,8 @@ def log_action(user, action, detail=''):
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         username = user.username if user else '系统'
         line = f'{timestamp} | {username} | {action}: {detail}\n'
-        with open(log_file, 'a', encoding='utf-8') as f:
-            f.write(line)
+        with _LOG_LOCK:
+            with open(log_file, 'a', encoding='utf-8') as f:
+                f.write(line)
     except Exception:
         pass

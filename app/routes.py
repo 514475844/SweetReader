@@ -49,6 +49,22 @@ def _like_contains(value):
     return '%' + _like_literal(value) + '%'
 
 
+def _int_arg(name, default, lo, hi):
+    """读取整数 query 参数并夹逼到 [lo, hi]；非法/超大值回退 default。
+
+    [FIX] 超大 page/offset 会算出超出 SQLite INTEGER 的 OFFSET，
+    抛 OverflowError → 500，这里统一收口。
+    """
+    raw = request.args.get(name)
+    if raw is None or raw == '':
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, v))
+
+
 def _safe_join(base, rel):
     """把相对路径安全拼到 base 下；越界、绝对路径、盘符、'..' 一律返回 None。
 
@@ -689,6 +705,17 @@ def _descendant_category_ids(root):
     return out
 
 
+def _cat_is_root(cat):
+    """根分类（path='' 且无父级）只是书库目录树的占位节点，不能改名/移动/删除。"""
+    return cat is not None and cat.parent_id is None and not (cat.path or '').strip()
+
+
+def _cat_path_join(parent, name):
+    """拼分类路径：根分类 path='' 时一级分类直接是 name，不能拼出 '/name'。"""
+    pp = (parent.path or '').strip('/') if parent is not None else ''
+    return (pp + '/' + name) if pp else name
+
+
 @bp.route('/api/books')
 @login_required
 def api_books():
@@ -745,16 +772,13 @@ def api_all_books():
     hidden = set()
     if current_user.is_authenticated and not current_user.is_admin:
         hidden = _hidden_book_ids(current_user.id)
+    _k = db.func.coalesce(Book.initial, 'Other')
+    _q = db.session.query(_k, db.func.count(Book.id))
     if hidden:
-        rows = db.session.execute(db.text(
-            "SELECT COALESCE(initial, 'Other') AS k, COUNT(*) AS n "
-            "FROM book WHERE id NOT IN :ids GROUP BY k"
-        ), {"ids": tuple(hidden)}).fetchall()
-    else:
-        rows = db.session.execute(db.text(
-            "SELECT COALESCE(initial, 'Other') AS k, COUNT(*) AS n "
-            "FROM book GROUP BY k"
-        )).fetchall()
+        # [FIX] 不能把 tuple 绑进原生 SQL 的 IN (:ids)：SQLAlchemy 2.0 不会展开，
+        # SQLite 报 near "?": syntax error → 普通用户一旦有隐藏书接口就 500。
+        _q = _q.filter(~Book.id.in_(hidden))
+    rows = _q.group_by(_k).all()
     return jsonify({k: n for k, n in rows})
 
 @bp.route('/api/categories')
@@ -1274,6 +1298,9 @@ def get_book_content(book_id):
         except Exception:
             pass
 
+    if ext == '.epub':
+        # epub.js 依赖正确的 MIME；send_file 默认给 application/octet-stream
+        return send_file(file_path, mimetype='application/epub+zip')
     if ext in BINARY_EXTS:
         return send_file(file_path)
     # 其余（含 .txt 及其它纯文本扩展名，如 .text/.cn/.log/.md 等）
@@ -1305,9 +1332,7 @@ def category_view(category_path):
     # 原来这里直接 .all() 把整个分类的书一次性捞出来渲染，大分类（几千本）会拖垮页面；
     # 改成服务端分页，每页 60 本，并支持按书名/作者筛选。
     q = request.args.get('q', '').strip()
-    page = request.args.get('page', 1, type=int)
-    if page < 1:
-        page = 1
+    page = _int_arg('page', 1, 1, 1000000)
     per_page = 60
     query = Book.query.filter_by(category_id=category.id)
     query = _visibility_filter(query, current_user)
@@ -1538,11 +1563,23 @@ def delete_user(user_id):
         admin_count = User.query.filter_by(is_admin=True).count()
         if admin_count <= 1:
             return jsonify({'success': False, 'message': '不能删除最后一位管理员'}), 400
-    # 清理该用户的从属数据，避免留下悬空记录（阅读进度 / 书签 / 登录历史 / 主题设置）
+    # 清理该用户的从属数据，避免留下悬空记录
+    # （阅读进度 / 书签 / 登录历史 / 主题设置 / 登录设备 / 书籍权限 / 授权引用）
     ReadingProgress.query.filter_by(user_id=user.id).delete(synchronize_session=False)
     Bookmark.query.filter_by(user_id=user.id).delete(synchronize_session=False)
     LoginEvent.query.filter_by(user_id=user.id).delete(synchronize_session=False)
     UserTheme.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+    UserDevice.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+    BookPermission.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+    # 被删用户做过的授权人 / 授权记录引用一并置空，避免指向不存在的 user.id
+    BookPermission.query.filter_by(granted_by=user.id).update(
+        {BookPermission.granted_by: None}, synchronize_session=False)
+    User.query.filter_by(granted_by=user.id).update(
+        {User.granted_by: None}, synchronize_session=False)
+    InviteCode.query.filter_by(created_by=user.id).update(
+        {InviteCode.created_by: None}, synchronize_session=False)
+    InviteCode.query.filter_by(used_by=user.id).update(
+        {InviteCode.used_by: None}, synchronize_session=False)
     db.session.delete(user)
     db.session.commit()
     log_action(current_user, '用户管理', f'删除账号 {user.username}')
@@ -1704,7 +1741,10 @@ def export_reading_csv():
             yield buf.getvalue()
             buf.seek(0); buf.truncate(0)
 
-    resp = Response(_csv_rows(), mimetype='text/csv; charset=utf-8')
+    from flask import stream_with_context
+    # [FIX] 生成器在请求上下文外迭代时，yield_per 的流式查询会抛
+    # "Working outside of application context" 导致响应中途断开（只出表头）。
+    resp = Response(stream_with_context(_csv_rows()), mimetype='text/csv; charset=utf-8')
     resp.headers['Content-Disposition'] = 'attachment; filename="reading_stats.csv"'
     return resp
 
@@ -3227,9 +3267,14 @@ def _extract_rar_via_rarfile(archive_path, extract_dir):
             if info.is_dir():
                 continue
             rel = info.filename.replace('\\', '/')
-            target = os.path.join(extract_dir, *rel.split('/'))
-            if not os.path.abspath(target).startswith(os.path.abspath(extract_dir)):
-                continue  # 路径穿越防护
+            base_abs = os.path.abspath(extract_dir)
+            target = os.path.abspath(os.path.join(extract_dir, *rel.split('/')))
+            try:
+                # [FIX] 前缀字符串判断不严（/tmp/x 会误放行 /tmp/xy）；改用 commonpath
+                if target == base_abs or os.path.commonpath([base_abs, target]) != base_abs:
+                    continue  # 路径穿越防护
+            except ValueError:
+                continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with rf.open(info) as src, open(target, 'wb') as dst:
                 shutil.copyfileobj(src, dst)
@@ -3690,13 +3735,10 @@ def admin_import_books():
         import shutil
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    #  导入后更新相关分类计数（含自动分类命中的分类）
+    #  导入后更新分类计数（含自动分类命中的分类），统一按扫描器的累计口径重算
     try:
-        for cid in affected_cats:
-            cat = Category.query.get(cid)
-            if cat:
-                cat.book_count = Book.query.filter_by(category_id=cat.id).count()
-        db.session.commit()
+        if affected_cats:
+            CategoryScanner._update_category_counts()
     except Exception:
         db.session.rollback()
 
@@ -3970,7 +4012,7 @@ def admin_books():
     if not (current_user.is_admin or current_user.is_sub_admin):
         flash('仅管理员或被授权的子管理员可访问', 'error')
         return redirect(url_for('main.library'))
-    page = request.args.get('page', 1, type=int)
+    page = _int_arg('page', 1, 1, 1000000)
     q = request.args.get('q', '').strip()
     query = Book.query
     if q:
@@ -4023,7 +4065,7 @@ def admin_book_detail(book_id):
             if book.category_id:
                 cat = Category.query.get(book.category_id)
                 if cat:
-                    cat.book_count = Book.query.filter_by(category_id=cat.id).count()
+                    _refresh_category_count(cat.id)
                     db.session.commit()
         except Exception:
             db.session.rollback()
@@ -4485,12 +4527,40 @@ def _flush_pending_deletes(reports):
 
 
 def _refresh_category_count(cat_id):
+    """把分类及其所有祖先的 book_count 重算为「含全部子孙的累计数」并写回会话（不提交）。
+
+    [FIX] 原实现只写直属书数：与扫描器的累计口径不一致，且父级分类永远不更新。
+    """
     if not cat_id:
         return
     try:
         cat = Category.query.get(cat_id)
-        if cat:
-            cat.book_count = Book.query.filter_by(category_id=cat.id).count()
+        if not cat:
+            return
+        direct = dict(db.session.query(Book.category_id, db.func.count(Book.id))
+                      .filter(Book.category_id.isnot(None))
+                      .group_by(Book.category_id).all())
+        rows = db.session.query(Category.id, Category.parent_id).all()
+        kids = {}
+        for cid, pid in rows:
+            kids.setdefault(pid, []).append(cid)
+        memo = {}
+
+        def _acc(cid, depth=0):
+            if cid in memo:
+                return memo[cid]
+            total = direct.get(cid, 0)
+            if depth < 64:  # 防御脏数据成环
+                for k in kids.get(cid, ()):
+                    total += _acc(k, depth + 1)
+            memo[cid] = total
+            return total
+
+        cur, seen = cat, set()
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            cur.book_count = _acc(cur.id)
+            cur = cur.parent
     except Exception:
         db.session.rollback()
 
@@ -4650,29 +4720,30 @@ def admin_books_merge():
               description='由 %d 本书合并生成' % written,
               file_type='txt', file_size=total, relative_path=rel,
               initial=books[0].initial, category_id=books[0].category_id)
-    db.session.add(nb)
-    db.session.commit()
+    # [FIX] 合并 + 删除源书放在同一事务里；源书必须走 _purge_book 先清掉
+    # 书签/阅读进度/隐藏权限（否则自动 flush 置空非空外键触发 IntegrityError 500）。
+    # 磁盘文件延后到 commit 成功后再删；失败则回滚并清掉刚写出的合并文件。
     removed = 0
-    if delete_sources:
-        for b in books:
-            src = (_safe_join(str(books_dir), b.relative_path or b.filename)
-                   or _safe_join(str(books_dir), b.filename))
-            try:
-                if src and os.path.exists(src) and os.path.isfile(src):
-                    os.remove(src)
-            except Exception:
-                pass
-            db.session.delete(b)
-            removed += 1
+    reports = []
+    try:
+        db.session.add(nb)
+        if delete_sources:
+            for b in books:
+                reports.append(_purge_book(b, defer_files=True))
+                removed += 1
+        if nb.category_id:
+            _refresh_category_count(nb.category_id)
         db.session.commit()
+    except Exception as e:
+        db.session.rollback()
         try:
-            if nb.category_id:
-                cat = Category.query.get(nb.category_id)
-                if cat:
-                    cat.book_count = Book.query.filter_by(category_id=cat.id).count()
-                    db.session.commit()
+            if os.path.exists(out_path):
+                os.remove(out_path)
         except Exception:
-            db.session.rollback()
+            pass
+        return jsonify({'success': False, 'message': '合并失败：%s' % e}), 500
+    if reports:
+        _flush_pending_deletes(reports)
     log_action(current_user, '合并书籍', '%d 本 → 《%s》' % (written, title))
     return jsonify({'success': True, 'book_id': nb.id, 'title': title,
                     'size': total, 'merged': written, 'removed_sources': removed})
@@ -4693,7 +4764,7 @@ def admin_category_create():
     parent = Category.query.get(parent_id) if parent_id else None
     if parent_id and not parent:
         return jsonify({'success': False, 'message': '父分类不存在'}), 400
-    path = (parent.path + '/' + name) if parent else name
+    path = _cat_path_join(parent, name)
     if not _valid_cat_path(path):
         return jsonify({'success': False, 'message': '分类路径不合法'}), 400
     if Category.query.filter_by(path=path).first():
@@ -4715,7 +4786,11 @@ def admin_category_delete(cat_id):
     if not _require_cap('manage_books'):
         return jsonify({'success': False, 'message': '无权限'}), 403
     cat = Category.query.get_or_404(cat_id)
-    if (cat.book_count or 0) > 0 or Category.query.filter_by(parent_id=cat.id).count() > 0:
+    if _cat_is_root(cat):
+        return jsonify({'success': False, 'message': '根分类不能删除'}), 400
+    # [FIX] 不信任缓存的 book_count（可能陈旧为 0），直接查实际挂书数
+    has_books = Book.query.filter_by(category_id=cat.id).count() > 0
+    if has_books or Category.query.filter_by(parent_id=cat.id).count() > 0:
         return jsonify({'success': False, 'message': '该分类下仍有书籍或子分类，不能删除'}), 400
     db.session.delete(cat)
     db.session.commit()
@@ -4730,16 +4805,17 @@ def admin_books_invalid():
     全量 stat 很慢，这里按 offset/limit 分段扫描，返回 has_more 供前端继续。"""
     if not _require_cap('manage_books'):
         return jsonify({'success': False, 'message': '无书籍管理权限'}), 403
-    offset = max(0, request.args.get('offset', 0, type=int))
+    offset = _int_arg('offset', 0, 0, 1000000000)
     # [FIX] 负 limit 在 SQLite 等于「无限制」，会一次 stat 全库卡死；补下限
-    limit = min(max(request.args.get('limit', 300, type=int), 1), 1000)
+    limit = _int_arg('limit', 300, 1, 1000)
     rows = (db.session.query(Book.id, Book.title, Book.filename, Book.relative_path, Book.file_type)
             .order_by(Book.id.asc()).offset(offset).limit(limit).all())
     books_dir = str(current_app.config['BOOKS_DIR'])
     bad = []
     for bid, title, fn, rel, ft in rows:
-        p = os.path.join(books_dir, rel or fn)
-        if not os.path.exists(p):
+        # [FIX] 与其它读取路径一致：走 _safe_join，避免 relative_path 越界/盘符
+        p = _safe_join(books_dir, rel or fn)
+        if not p or not os.path.exists(p):
             bad.append({'id': bid, 'title': title or fn, 'filename': fn,
                         'file_type': ft or ''})
     scanned = len(rows)
@@ -4866,15 +4942,12 @@ def admin_books_batch():
         files_deleted = sum(1 for rep in pending_reports if rep.get('file_deleted'))
         files_failed = [rep['book_id'] for rep in pending_reports if rep.get('errors')]
     _invalidate_tags_cache()  # 批量操作可能改了标签
-    # 重算受影响分类的书本数
-    for cid in touched:
-        c = Category.query.get(cid)
-        if c:
-            c.book_count = Book.query.filter_by(category_id=c.id).count()
-    try:
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
+    # 重算全部分类的累计书本数（一次 GROUP BY；批量操作可能涉及多个分类及其祖先）
+    if touched:
+        try:
+            CategoryScanner._update_category_counts()
+        except Exception:
+            db.session.rollback()
     log_action(current_user, '书籍批量操作', '%s 共 %d 本' % (action, ok))
     return jsonify({'success': True, 'affected': ok, 'failed': failed,
                     'files_deleted': files_deleted, 'files_failed': files_failed,
@@ -4903,8 +4976,8 @@ def admin_books_rename_plan():
     """
     if not _require_cap('manage_books'):
         return jsonify({'success': False, 'message': '无书籍管理权限'}), 403
-    offset = max(0, request.args.get('offset', 0, type=int))
-    limit = min(max(request.args.get('limit', 800, type=int), 1), 2000)
+    offset = _int_arg('offset', 0, 0, 1000000000)
+    limit = _int_arg('limit', 800, 1, 2000)
     rows = _tidy_rows(offset, limit)
     items = []
     for bid, title, fn, ft, cid, _tg in rows:
@@ -4997,8 +5070,8 @@ def admin_books_auto_tags():
     """
     if not _require_cap('manage_books'):
         return jsonify({'success': False, 'message': '无书籍管理权限'}), 403
-    offset = max(0, request.args.get('offset', 0, type=int))
-    limit = min(max(request.args.get('limit', 800, type=int), 1), 2000)
+    offset = _int_arg('offset', 0, 0, 1000000000)
+    limit = _int_arg('limit', 800, 1, 2000)
     include_series = request.args.get('include_series') == '1'
     only_missing = request.args.get('only_missing') == '1'
     # 系列名标签：按 group_series 全库扫一遍（与 /api/admin/books/series 同成本），
@@ -5194,7 +5267,7 @@ def admin_book_split(book_id):
         if book.category_id:
             cat = Category.query.get(book.category_id)
             if cat:
-                cat.book_count = Book.query.filter_by(category_id=cat.id).count()
+                _refresh_category_count(cat.id)
                 db.session.commit()
     except Exception:
         db.session.rollback()
@@ -5365,13 +5438,16 @@ def admin_category_rename(cat_id):
     if not current_user.is_admin:
         return jsonify({'success': False, 'message': '需要管理员权限'}), 403
     cat = Category.query.get_or_404(cat_id)
+    if _cat_is_root(cat):
+        return jsonify({'success': False, 'message': '根分类不能重命名'}), 400
     data = request.get_json(silent=True) or {}
     new_name = (data.get('name') or '').strip()
     if not _valid_cat_name(new_name):
         return jsonify({'success': False,
                         'message': '名称不能为空，且不能包含斜杠、. 或 .. 等路径片段'}), 400
     old_path = cat.path
-    new_path = (cat.parent.path + '/' + new_name) if cat.parent else new_name
+    # [FIX] 父级是根分类(path='')时直接拼会得到 '/name'，必须按空父路径处理
+    new_path = _cat_path_join(cat.parent, new_name)
     if not _valid_cat_path(new_path):
         return jsonify({'success': False, 'message': '分类路径不合法'}), 400
     if new_path != old_path and Category.query.filter_by(path=new_path).first():
@@ -5398,6 +5474,8 @@ def admin_category_move(cat_id):
     if not _require_cap('manage_books'):
         return jsonify({'success': False, 'message': '无权限'}), 403
     cat = Category.query.get_or_404(cat_id)
+    if _cat_is_root(cat):
+        return jsonify({'success': False, 'message': '根分类不能移动'}), 400
     data = request.get_json(silent=True) or {}
     raw = data.get('parent_id')
     if raw in (None, '', 'null'):
@@ -5413,11 +5491,12 @@ def admin_category_move(cat_id):
         new_parent = Category.query.get(new_parent_id)
         if not new_parent:
             return jsonify({'success': False, 'message': '目标分类不存在'}), 404
-        if new_parent.path == cat.path or new_parent.path.startswith(cat.path + '/'):
+        # [FIX] 按父子 id 判环（根分类 path='' 时 path 前缀判断会失效）
+        if new_parent.id in _descendant_category_ids(cat):
             return jsonify({'success': False, 'message': '不能移动到自身的子分类'}), 400
     old_path = cat.path
     old_level = cat.level
-    new_path = (new_parent.path + '/' + cat.name) if new_parent else cat.name
+    new_path = _cat_path_join(new_parent, cat.name)
     if new_path != old_path and Category.query.filter_by(path=new_path).first():
         return jsonify({'success': False, 'message': '目标位置已存在同名分类'}), 409
     cat.parent_id = new_parent_id
@@ -5458,16 +5537,15 @@ def admin_category_batch_move():
         new_parent = Category.query.get(new_parent_id)
         if not new_parent:
             return jsonify({'success': False, 'message': '目标分类不存在'}), 404
-    # 整体成环检测：目标不能是任一待移动分类或其子树（用 path 前缀，纯 DB 查询，可靠）
+    # 整体成环检测：目标不能是任一待移动分类或其子树（按父子 id 展开，根分类 path='' 也可靠）
     moving_ids = set()
     for cid in ids:
         c = Category.query.get(cid)
         if not c:
             continue
-        moving_ids.add(c.id)
-        for ch in Category.query.filter(
-                Category.path.like(_like_prefix(c.path + '/'), escape='\\')).all():
-            moving_ids.add(ch.id)
+        if _cat_is_root(c):
+            return jsonify({'success': False, 'message': '根分类不能移动'}), 400
+        moving_ids.update(_descendant_category_ids(c))
     if new_parent_id in moving_ids:
         return jsonify({'success': False, 'message': '目标分类不能是待移动分类或其子分类'}), 400
     results = []
@@ -5477,7 +5555,9 @@ def admin_category_batch_move():
             results.append({'id': cid, 'ok': False, 'msg': '分类不存在'}); continue
         old_path = c.path
         old_level = c.level
-        new_path = (new_parent.path + '/' + c.name) if new_parent else c.name
+        if new_parent is not None and new_parent.id == c.id:
+            results.append({'id': cid, 'ok': False, 'msg': '不能移动到自身'}); continue
+        new_path = _cat_path_join(new_parent, c.name)
         if new_path != old_path and Category.query.filter_by(path=new_path).first():
             results.append({'id': cid, 'ok': False, 'msg': '目标位置已存在同名分类'}); continue
         c.parent_id = new_parent_id
@@ -5515,6 +5595,8 @@ def admin_category_merge(cat_id):
         return jsonify({'success': False, 'message': '目标分类不存在'}), 404
     if target.id == src.id:
         return jsonify({'success': False, 'message': '不能合并到自身'}), 400
+    if _cat_is_root(src) or _cat_is_root(target):
+        return jsonify({'success': False, 'message': '根分类不能参与合并'}), 400
     # 收集源子树（含自身）
     subtree = []
     stack = [src]
@@ -5531,7 +5613,8 @@ def admin_category_merge(cat_id):
     # 先删深层（避免父先于子删除触发外键约束）
     for c in sorted(subtree, key=lambda x: (-x.level, -x.id)):
         db.session.delete(c)
-    target.book_count = Book.query.filter_by(category_id=target.id).count()
+    # [FIX] 目标及其祖先的计数一起重算（原实现只写目标直属数且不刷新祖先）
+    _refresh_category_count(target.id)
     try:
         db.session.commit()
     except Exception as e:
@@ -5569,6 +5652,8 @@ def _serialize_tags(tags):
 @login_required
 def api_get_tags(book_id):
     book = Book.query.get_or_404(book_id)
+    if not _book_visible_or_404(book, current_user):
+        abort(404)
     return jsonify({
         'success': True,
         'tags': _parse_tags(book.tags),
@@ -5632,20 +5717,26 @@ def _invalidate_tags_cache():
 @login_required
 def api_tags():
     """常用标签及计数（只扫有标签的书；结果缓存，写操作即时失效）。"""
+    # 普通用户有隐藏书时不能走全库缓存（会暴露隐藏书的标签计数），单独按可见书聚合
+    hidden = set()
+    if current_user.is_authenticated and not current_user.is_admin:
+        hidden = _hidden_book_ids(current_user.id)
     now = time.time()
-    if _tags_cache['data'] is not None and now - _tags_cache['ts'] < _TAGS_CACHE_TTL:
+    if not hidden and _tags_cache['data'] is not None and now - _tags_cache['ts'] < _TAGS_CACHE_TTL:
         return jsonify({'success': True, 'tags': _tags_cache['data'], 'cached': True})
-    rows = db.session.execute(db.text(
-        "SELECT tags FROM book WHERE tags IS NOT NULL AND tags != ''"
-    )).fetchall()
+    q = db.session.query(Book.tags).filter(Book.tags.isnot(None), Book.tags != '')
+    if hidden:
+        q = q.filter(~Book.id.in_(hidden))
+    rows = q.all()
     counter = {}
     for (t,) in rows:
         for x in _parse_tags(t):
             counter[x] = counter.get(x, 0) + 1
     top = sorted(counter.items(), key=lambda kv: -kv[1])[:30]
     data = [{'name': k, 'count': v} for k, v in top]
-    _tags_cache['ts'] = now
-    _tags_cache['data'] = data
+    if not hidden:
+        _tags_cache['ts'] = now
+        _tags_cache['data'] = data
     return jsonify({'success': True, 'tags': data})
 
 
@@ -5659,10 +5750,8 @@ def health():
 @login_required
 def api_books_page():
     """分页获取书籍列表"""
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 50, type=int)
-    page = max(1, int(page))
-    per_page = max(1, min(200, int(per_page)))
+    page = _int_arg('page', 1, 1, 1000000)
+    per_page = _int_arg('per_page', 50, 1, 200)
     category = request.args.get('category', 'all')
     letter = request.args.get('letter', 'all')
     format_filter = request.args.get('format', 'all')
@@ -5836,11 +5925,19 @@ def api_books_page():
 def get_recommendations(book_id):
     """获取相关阅读推荐（优先同系列下一部/集，其次同分类、同作者）"""
     book = Book.query.get_or_404(book_id)
+    if not _book_visible_or_404(book, current_user):
+        abort(404)
+    # [FIX] 隐藏书不得出现在推荐里：在 add() 统一拦截，避免补位时又被随机兜底填回来
+    hidden = set()
+    if not current_user.is_admin:
+        hidden = _hidden_book_ids(current_user.id)
     recommendations = []
     seen = set()
 
     def add(b, reason):
         if not b or b.id == book_id or b.id in seen:
+            return
+        if hidden and b.id in hidden:
             return
         seen.add(b.id)
         recommendations.append({
@@ -5921,11 +6018,7 @@ def get_recommendations(book_id):
                 break
             add(b, '猜你喜欢')
 
-    # #540 一致性：普通用户不应看到被隐藏书籍的推荐（标题也属于可见性范畴）
-    if not current_user.is_admin:
-        hidden = _hidden_book_ids(current_user.id)
-        if hidden:
-            recommendations = [r for r in recommendations if r['id'] not in hidden]
+    # #540 一致性：隐藏书已在 add() 中拦截，这里无需再过滤
     return jsonify({
         'success': True,
         'recommendations': recommendations

@@ -142,7 +142,7 @@
                 {% if crumbs %}
                     {% for c in crumbs %}
                         {% if c.path %}
-                            <a href="/category/{{ crumb_path if not loop.last else c.path }}">{{ c.name }}</a>
+                            <a href="/category/{{ c.path }}">{{ c.name }}</a>
                         {% else %}
                             {{ c.name }}
                         {% endif %}

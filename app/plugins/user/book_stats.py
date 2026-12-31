@@ -10,7 +10,7 @@
 把本文件复制改一改，就是你的第一个插件。设置读取用 registry.get_settings('book_stats')。
 """
 from flask import Blueprint, render_template
-from flask_login import login_required
+from flask_login import login_required, current_user
 from app.models import Book, Category, db
 from app.plugins import Plugin, PluginEntry, registry
 
@@ -31,17 +31,58 @@ def stats_page():
     show_format = bool(cfg.get('show_format', True))
     show_recent = bool(cfg.get('show_recent', True))
 
-    total = Book.query.count()
+    # [FIX] 普通用户有隐藏书时，总量/格式分布/热门分类/最近入库都要按可见书统计，
+    # 否则会泄露隐藏书的数量与书名。
+    hidden = set()
+    if current_user.is_authenticated and not current_user.is_admin:
+        from app.routes import _hidden_book_ids
+        hidden = _hidden_book_ids(current_user.id)
+
+    def _vis(q):
+        return q.filter(~Book.id.in_(hidden)) if hidden else q
+
+    total = _vis(Book.query).count()
     by_format = []
     if show_format:
-        by_format = (db.session.query(Book.file_type, db.func.count(Book.id))
-                     .group_by(Book.file_type)
+        fq = db.session.query(Book.file_type, db.func.count(Book.id))
+        if hidden:
+            fq = fq.filter(~Book.id.in_(hidden))
+        by_format = (fq.group_by(Book.file_type)
                      .order_by(db.func.count(Book.id).desc()).all())
-    top_cats = (Category.query.filter(Category.book_count > 0)
-                .order_by(Category.book_count.desc()).limit(top_n).all())
+    if hidden:
+        # 隐藏书存在时按可见书实时统计，并换算成「含子孙累计」口径
+        cnt_rows = (db.session.query(Book.category_id, db.func.count(Book.id))
+                    .filter(~Book.id.in_(hidden), Book.category_id.isnot(None))
+                    .group_by(Book.category_id).all())
+        direct = {cid: n for cid, n in cnt_rows}
+        all_rows = db.session.query(Category.id, Category.parent_id).all()
+        kids = {}
+        for cid, pid in all_rows:
+            kids.setdefault(pid, []).append(cid)
+        cum = {}
+
+        def _acc(cid, depth=0):
+            if cid in cum:
+                return cum[cid]
+            t = direct.get(cid, 0)
+            if depth < 64:
+                for k in kids.get(cid, ()):
+                    t += _acc(k, depth + 1)
+            cum[cid] = t
+            return t
+
+        ranked = sorted(all_rows, key=lambda r: -_acc(r[0]))[:top_n]
+        cats = {c.id: c for c in Category.query.filter(
+            Category.id.in_([r[0] for r in ranked])).all()} if ranked else {}
+        top_cats = [{'id': r[0], 'name': cats[r[0]].name,
+                     'book_count': cum.get(r[0], 0)}
+                    for r in ranked if r[0] in cats and cum.get(r[0], 0) > 0]
+    else:
+        top_cats = (Category.query.filter(Category.book_count > 0)
+                    .order_by(Category.book_count.desc()).limit(top_n).all())
     recent = []
     if show_recent:
-        recent = Book.query.order_by(Book.id.desc()).limit(10).all()
+        recent = _vis(Book.query).order_by(Book.id.desc()).limit(10).all()
     return render_template('stats.html',
                            total=total,
                            by_format=[(t or '未知', c) for t, c in by_format],

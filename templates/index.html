@@ -2389,7 +2389,7 @@ document.addEventListener('DOMContentLoaded', restoreExpandedCats);
     } catch (e) {}
 })();
 
-function esc(s){ return (s||'').replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function esc(s){ return (s||'').replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 var _heroTimer = null;
 function loadHero(){
   var box = document.getElementById('heroCarousel');

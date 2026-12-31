@@ -280,9 +280,6 @@ def normalize_series_key(base):
     return s.lower()
 
 
-    return None
-
-
 def group_series(rows, min_size=2, max_groups=80, max_books_per_group=40):
     """把书籍列表聚成「同系列」分组。
 
